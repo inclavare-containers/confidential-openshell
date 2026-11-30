@@ -84,6 +84,7 @@ mod image_update;
 pub type WatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, KubernetesDriverError>> + Send>>;
 
+type SandboxCrIdentity<'a> = (String, &'a str, &'a str);
 const MANAGED_SSH_NETWORK_POLICY_NAME: &str = "openshell-sandbox-ssh";
 const AGENT_SANDBOX_TRACE_CONTEXT_ANNOTATION: &str = "opentelemetry.io/trace-context";
 const ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING: &str = "openshell.ai/sandbox-runtime-bootstrapping";
@@ -2364,18 +2365,17 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    fn owned_sandbox_id(&self, object: &DynamicObject) -> Result<Option<String>, String> {
-        let (Ok(sandbox_id), Some(namespace), Some(uid)) = (
-            sandbox_id_from_object(object),
-            object.metadata.namespace.as_deref(),
-            object.metadata.uid.as_deref(),
-        ) else {
+    fn owned_sandbox_identity<'a>(
+        &self,
+        object: &'a DynamicObject,
+    ) -> Result<Option<SandboxCrIdentity<'a>>, String> {
+        let Some((sandbox_id, namespace, uid)) = sandbox_cr_identity(object) else {
             return Ok(None);
         };
         self.confidential
             .store
             .workspace_owner_matches(&sandbox_id, namespace, uid)
-            .map(|matches| matches.then_some(sandbox_id))
+            .map(|matches| matches.then_some((sandbox_id, namespace, uid)))
             .map_err(|error| format!("read confidential sandbox ownership: {error}"))
     }
 
@@ -2386,7 +2386,9 @@ impl KubernetesComputeDriver {
     ) -> Result<Option<DynamicObject>, String> {
         let mut owned = None;
         for object in objects {
-            if self.owned_sandbox_id(&object)?.as_deref() == Some(sandbox_id)
+            if self
+                .owned_sandbox_identity(&object)?
+                .is_some_and(|(id, _, _)| id == sandbox_id)
                 && owned.replace(object).is_some()
             {
                 return Err("multiple Kubernetes Sandboxes match trusted owners".to_string());
@@ -2594,7 +2596,7 @@ impl KubernetesComputeDriver {
             Ok(Ok(list)) => {
                 let mut sandboxes = Vec::new();
                 for obj in list.items {
-                    if self.owned_sandbox_id(&obj)?.is_none() {
+                    if self.owned_sandbox_identity(&obj)?.is_none() {
                         continue;
                     }
                     let name = obj.metadata.name.clone().unwrap_or_default();
@@ -4818,10 +4820,25 @@ impl KubernetesComputeDriver {
             .map_err(|error| format!("revoke confidential sandbox {}: {error}", marker.sandbox_id))
     }
 
+    fn fence_sandbox_deletion(
+        &self,
+        sandbox_id: &str,
+        namespace: &str,
+        uid: &str,
+    ) -> Result<PendingDelete, String> {
+        let marker = self
+            .confidential
+            .store
+            .begin_delete(sandbox_id, namespace, uid, None)
+            .map_err(|error| format!("fence confidential sandbox deletion: {error}"))?;
+        self.withdraw_sandbox_authorization_for_delete(&marker)?;
+        Ok(marker)
+    }
+
     async fn delete_sandbox_inner(
         &self,
         sandbox_id: &str,
-        expected_cr_uid: Option<&str>,
+        recovery: Option<PendingDelete>,
     ) -> Result<bool, String> {
         info!(
             sandbox_id = %sandbox_id,
@@ -4829,6 +4846,14 @@ impl KubernetesComputeDriver {
             "Deleting sandbox from Kubernetes"
         );
 
+        let recovering = recovery.is_some();
+        let role_pods_absent = async |marker: &PendingDelete| {
+            if recovering {
+                self.deleted_cr_role_pods_absent(marker).await
+            } else {
+                self.sandbox_runtime_role_pods_absent(sandbox_id).await
+            }
+        };
         let lookup_api = self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await?;
@@ -4840,7 +4865,13 @@ impl KubernetesComputeDriver {
         )
         .await
         {
-            Ok(Ok(list)) => {
+            Ok(Ok(mut list)) => {
+                if let Some(marker) = &recovery {
+                    list.items.retain(|object| {
+                        object.metadata.namespace.as_deref() == Some(&marker.namespace)
+                            && object.metadata.uid.as_deref() == Some(&marker.sandbox_cr_uid)
+                    });
+                }
                 if let Some(obj) = self.require_owned_sandbox_if_present(sandbox_id, list.items)? {
                     match obj.metadata.name.clone() {
                         Some(name) => {
@@ -4849,11 +4880,6 @@ impl KubernetesComputeDriver {
                                 .namespace
                                 .clone()
                                 .unwrap_or_else(|| self.config.namespace.clone());
-                            if expected_cr_uid.is_some_and(|expected| {
-                                obj.metadata.uid.as_deref() != Some(expected)
-                            }) {
-                                return Err("Sandbox CR was replaced during deletion; retry ownership review".to_string());
-                            }
                             let pc = Preconditions {
                                 uid: obj.metadata.uid.clone(),
                                 resource_version: None,
@@ -4873,6 +4899,16 @@ impl KubernetesComputeDriver {
                     }
                 } else {
                     debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
+                    if let Some(marker) = &recovery {
+                        if !self.deleted_cr_role_pods_absent(marker).await? {
+                            return Err("Sandbox role Pod deletion was not confirmed".to_string());
+                        }
+                        self.confidential
+                            .store
+                            .finish_delete(marker)
+                            .map_err(|error| error.to_string())?;
+                        return Ok(false);
+                    }
                     let mut cleanup_errors = Vec::new();
                     let mut markers: Vec<PendingDelete> = self
                         .confidential
@@ -4880,10 +4916,7 @@ impl KubernetesComputeDriver {
                         .pending_deletes()
                         .map_err(|error| error.to_string())?
                         .into_iter()
-                        .filter(|marker| {
-                            marker.sandbox_id == sandbox_id
-                                && expected_cr_uid.is_none_or(|uid| marker.sandbox_cr_uid == uid)
-                        })
+                        .filter(|marker| marker.sandbox_id == sandbox_id)
                         .collect();
                     for owner in self
                         .confidential
@@ -4891,10 +4924,7 @@ impl KubernetesComputeDriver {
                         .workspace_owners()
                         .map_err(|error| error.to_string())?
                         .into_iter()
-                        .filter(|owner| {
-                            owner.sandbox_id == sandbox_id
-                                && expected_cr_uid.is_none_or(|uid| owner.sandbox_cr_uid == uid)
-                        })
+                        .filter(|owner| owner.sandbox_id == sandbox_id)
                     {
                         if !markers.iter().any(|marker: &PendingDelete| {
                             marker.namespace == owner.namespace
@@ -4967,15 +4997,13 @@ impl KubernetesComputeDriver {
         let delete_api = self
             .supported_agent_sandbox_api(self.client.clone(), &obj_namespace)
             .await?;
-        let marker = {
-            let profile = &self.confidential;
-            let cr_uid = cr_uid.as_deref().expect("checked Sandbox CR UID");
-            let marker = profile
-                .store
-                .begin_delete(sandbox_id, &obj_namespace, cr_uid, None)
-                .map_err(|error| format!("fence confidential sandbox deletion: {error}"))?;
-            self.withdraw_sandbox_authorization_for_delete(&marker)?;
-            marker
+        let marker = match recovery {
+            Some(marker) => marker,
+            None => self.fence_sandbox_deletion(
+                sandbox_id,
+                &obj_namespace,
+                cr_uid.as_deref().expect("checked Sandbox CR UID"),
+            )?,
         };
         // UID is the deletion authority. Status/annotation resourceVersion
         // churn must not delay deletion or require a second lookup.
@@ -4983,7 +5011,7 @@ impl KubernetesComputeDriver {
         match tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.delete(&kube_name, &dp)).await {
             Ok(Ok(_response)) => {
                 info!(sandbox_id = %sandbox_id, namespace = %obj_namespace, "Sandbox deleted from Kubernetes");
-                {
+                if !recovering {
                     let pod_api = Api::<Pod>::namespaced(self.client.clone(), &obj_namespace);
                     let supervisor_pod_name = SandboxRuntimeNames::new(sandbox_id).supervisor_pod;
                     let deadline = tokio::time::Instant::now()
@@ -4996,22 +5024,19 @@ impl KubernetesComputeDriver {
                         deadline,
                     )
                     .await?;
-                    // API acceptance of DELETE does not mean the CR is gone.
-                    // Keep the unowned fence while finalizers can still leave
-                    // the controller able to reconcile a workload Pod.
-                    if !matches!(
-                        tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.get(&kube_name))
-                            .await,
-                        Ok(Err(KubeError::Api(kube::core::ErrorResponse {
-                            code: 404,
-                            ..
-                        })))
-                    ) {
-                        warn!(sandbox_id, "Sandbox CR deletion was not confirmed");
-                        return Err("Sandbox CR deletion was not confirmed".to_string());
-                    }
                 }
-                if !self.sandbox_runtime_role_pods_absent(sandbox_id).await? {
+                // API acceptance can leave the CR behind while finalizers run.
+                if !matches!(
+                    tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.get(&kube_name)).await,
+                    Ok(Err(KubeError::Api(kube::core::ErrorResponse {
+                        code: 404,
+                        ..
+                    })))
+                ) {
+                    warn!(sandbox_id, "Sandbox CR deletion was not confirmed");
+                    return Err("Sandbox CR deletion was not confirmed".to_string());
+                }
+                if !role_pods_absent(&marker).await? {
                     return Err("Sandbox role Pod deletion was not confirmed".to_string());
                 }
                 self.confidential
@@ -5023,7 +5048,7 @@ impl KubernetesComputeDriver {
             }
             Ok(Err(KubeError::Api(err))) if err.code == 404 => {
                 debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
-                if !self.sandbox_runtime_role_pods_absent(sandbox_id).await? {
+                if !role_pods_absent(&marker).await? {
                     return Err("Sandbox role Pod deletion was not confirmed".to_string());
                 }
                 self.confidential
@@ -5040,7 +5065,7 @@ impl KubernetesComputeDriver {
                             .to_string(),
                     ),
                     Ok(Err(KubeError::Api(get_err))) if get_err.code == 404 => {
-                        if !self.sandbox_runtime_role_pods_absent(sandbox_id).await? {
+                        if !role_pods_absent(&marker).await? {
                             return Err("Sandbox role Pod deletion was not confirmed".to_string());
                         }
                         self.confidential
@@ -5085,13 +5110,54 @@ impl KubernetesComputeDriver {
     }
 
     pub async fn sandbox_exists(&self, sandbox_id: &str) -> Result<bool, String> {
+        Ok(self.lookup_owned_sandbox(sandbox_id).await?.is_some())
+    }
+
+    async fn lookup_owned_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Option<DynamicObject>, String> {
+        let candidates = self
+            .list_sandbox_objects(&self.sandbox_lookup_selector(sandbox_id))
+            .await?;
+        self.select_owned_sandbox(sandbox_id, candidates)
+    }
+
+    async fn sandbox_uid_exists(
+        &self,
+        namespace: &str,
+        name: Option<&str>,
+        uid: &str,
+    ) -> Result<bool, String> {
+        let api = self
+            .supported_agent_sandbox_api(self.client.clone(), namespace)
+            .await?
+            .api;
+        tokio::time::timeout(KUBE_API_TIMEOUT, async {
+            if let Some(name) = name {
+                return api.get_opt(name).await.map(|object| {
+                    object.is_some_and(|object| object.metadata.uid.as_deref() == Some(uid))
+                });
+            }
+            // A crash can leave an owner before the launch intent records the CR name.
+            api.list(&ListParams::default()).await.map(|list| {
+                list.items
+                    .iter()
+                    .any(|object| object.metadata.uid.as_deref() == Some(uid))
+            })
+        })
+        .await
+        .map_err(|_| format!("timed out verifying Sandbox UID {uid} in {namespace}"))?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn list_sandbox_objects(&self, selector: &str) -> Result<Vec<DynamicObject>, String> {
         let agent_sandbox_api = self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await?;
-        let selector = self.sandbox_lookup_selector(sandbox_id);
-        let lp = ListParams::default().labels(&selector);
+        let lp = ListParams::default().labels(selector);
         match tokio::time::timeout(KUBE_API_TIMEOUT, agent_sandbox_api.api.list(&lp)).await {
-            Ok(Ok(list)) => Ok(self.select_owned_sandbox(sandbox_id, list.items)?.is_some()),
+            Ok(Ok(list)) => Ok(list.items),
             Ok(Err(err)) => Err(err.to_string()),
             Err(_elapsed) => Err(format!(
                 "timed out after {}s waiting for Kubernetes API",
@@ -5129,15 +5195,23 @@ impl KubernetesComputeDriver {
                 return;
             }
         };
-        let mut targets = std::collections::BTreeSet::new();
+        let mut targets = BTreeMap::new();
         for marker in pending {
             // Withdrawing private resources must not depend on Kubernetes API
             // availability. A previous renderer or filesystem failure may
             // have left a marker while its raw resources were still served.
-            if let Err(error) = self.withdraw_sandbox_authorization_for_delete(&marker) {
+            let withdrawn = self.withdraw_sandbox_authorization_for_delete(&marker);
+            if let Err(error) = &withdrawn {
                 warn!(sandbox_id = %marker.sandbox_id, %error, "confidential deletion authorization remains pending");
             }
-            targets.insert((marker.sandbox_id, Some(marker.sandbox_cr_uid)));
+            targets.insert(
+                (
+                    marker.sandbox_id.clone(),
+                    marker.namespace.clone(),
+                    marker.sandbox_cr_uid.clone(),
+                ),
+                withdrawn.map(|()| Some(marker)),
+            );
         }
         // Snapshot trusted owners before LIST: an owner created after the LIST
         // must never become an orphan candidate from that older observation.
@@ -5148,9 +5222,8 @@ impl KubernetesComputeDriver {
                 return;
             }
         };
-        // Older crashes or out-of-band CR deletion may leave an owner record
-        // without a pending marker. Only select it when no CR with this
-        // Sandbox ID exists; an active replacement UID must not be deleted.
+        // A crash or out-of-band deletion may leave an owner without a marker.
+        // Check its exact CR identity even if a replacement uses the same ID.
         let lookup_api = match self
             .supported_sandbox_api_for_lookup(self.client.clone())
             .await
@@ -5179,61 +5252,60 @@ impl KubernetesComputeDriver {
                 return;
             }
         };
-        let live_ids: std::collections::BTreeSet<String> = live
-            .items
-            .iter()
-            .filter_map(|object| sandbox_id_from_object(object).ok())
-            .collect();
+        let live_identities: HashSet<_> =
+            live.items.iter().filter_map(sandbox_cr_identity).collect();
         for owner in owners {
-            if !live_ids.contains(&owner.sandbox_id) {
-                targets.insert((owner.sandbox_id, Some(owner.sandbox_cr_uid)));
+            if !live_identities.contains(&(
+                owner.sandbox_id.clone(),
+                owner.namespace.as_str(),
+                owner.sandbox_cr_uid.as_str(),
+            )) {
+                targets
+                    .entry((owner.sandbox_id, owner.namespace, owner.sandbox_cr_uid))
+                    .or_insert(Ok(None));
             }
         }
-        for (sandbox_id, expected_uid) in targets {
+        for ((sandbox_id, namespace, uid), marker) in targets {
+            let Ok(marker) = marker else {
+                continue;
+            };
             let Ok(_guard) = self.lifecycle_lock(&sandbox_id).try_lock_owned() else {
                 continue;
             };
-            if let Err(error) = self
-                .delete_sandbox_inner(&sandbox_id, expected_uid.as_deref())
-                .await
-            {
-                if error.contains("replaced during deletion") {
-                    // The old UID may no longer own the CR name. Retire only
-                    // its frozen bindings; never delete the replacement.
-                    for marker in profile
-                        .store
-                        .pending_deletes()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|marker| {
-                            marker.sandbox_id == sandbox_id
-                                && expected_uid.as_deref() == Some(marker.sandbox_cr_uid.as_str())
-                        })
+            let marker = match marker {
+                Some(marker) => Ok(marker),
+                None => {
+                    let name = match profile.store.load_launch(&sandbox_id, &namespace, &uid) {
+                        Ok(launch) => launch.workload.metadata.name,
+                        Err(crate::bootstrap::StoreError::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            None
+                        }
+                        Err(error) => {
+                            warn!(%sandbox_id, %namespace, %uid, %error, "cannot read orphan Sandbox coordinates");
+                            continue;
+                        }
+                    };
+                    match self
+                        .sandbox_uid_exists(&namespace, name.as_deref(), &uid)
+                        .await
                     {
-                        match self.withdraw_sandbox_authorization_for_delete(&marker) {
-                            Ok(()) => match self.deleted_cr_role_pods_absent(&marker).await {
-                                Ok(true) => {
-                                    if let Err(finish_error) = profile.store.finish_delete(&marker)
-                                    {
-                                        warn!(sandbox_id, %finish_error, "could not finish old UID deletion fence");
-                                    }
-                                }
-                                Ok(false) => warn!(
-                                    sandbox_id,
-                                    "old UID role Pod still exists; retaining deletion fence"
-                                ),
-                                Err(verify_error) => {
-                                    warn!(sandbox_id, %verify_error, "could not verify old UID Pod deletion");
-                                }
-                            },
-                            Err(withdraw_error) => {
-                                warn!(sandbox_id, %withdraw_error, "could not retire old UID deletion fence");
-                            }
+                        Ok(true) => continue,
+                        Ok(false) => self.fence_sandbox_deletion(&sandbox_id, &namespace, &uid),
+                        Err(error) => {
+                            warn!(%sandbox_id, %namespace, %uid, %error, "cannot confirm orphan Sandbox UID is absent");
+                            continue;
                         }
                     }
-                } else {
-                    warn!(sandbox_id, %error, "confidential deletion remains pending");
                 }
+            };
+            let result = match marker {
+                Ok(marker) => self.delete_sandbox_inner(&sandbox_id, Some(marker)).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                warn!(sandbox_id, %namespace, %uid, %error, "confidential deletion remains pending");
             }
         }
     }
@@ -5313,6 +5385,14 @@ impl KubernetesComputeDriver {
                     continue;
                 }
             };
+            match self.owned_sandbox_identity(&object) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(%sandbox_id, %error, "cannot verify Sandbox ownership for reconciliation");
+                    continue;
+                }
+            }
             if let Err(error) = self.admit_stored_resources(&object).await {
                 warn!(%sandbox_id, reason = %error.message(), "Sandbox resource admission revalidation failed");
                 if error.code() == tonic::Code::FailedPrecondition {
@@ -5752,24 +5832,19 @@ impl KubernetesComputeDriver {
         lookup_api: &AgentSandboxApi,
         object: &DynamicObject,
     ) {
-        let Ok(sandbox_id) = sandbox_id_from_object(object) else {
+        let Some((sandbox_id, namespace, uid)) = sandbox_cr_identity(object) else {
             return;
         };
         if let Err(error) = self
             .confidential
             .store
-            .revoke_owned_sandbox(&sandbox_id, None)
+            .revoke_owned_sandbox(&sandbox_id, Some(uid))
         {
             warn!(%sandbox_id, %error, "could not fully withdraw authorization before suspension; revocation remains pending");
         }
         let Some(name) = object.metadata.name.as_deref() else {
             return;
         };
-        let namespace = object
-            .metadata
-            .namespace
-            .as_deref()
-            .unwrap_or(&self.config.namespace);
         let api =
             Self::agent_sandbox_api(self.client.clone(), &lookup_api.resource.version, namespace);
         let patch = sandbox_runtime_suspension_patch(
@@ -5833,11 +5908,6 @@ impl KubernetesComputeDriver {
             warn!(sandbox = name, "stale bootstrap lacks sandbox identity");
             return;
         };
-        if let Err(error) = self.require_owned_sandbox_if_present(&sandbox_id, vec![object.clone()])
-        {
-            warn!(sandbox = name, %error, "could not identify trusted stale bootstrap owner");
-            return;
-        }
         let marker = match self
             .confidential
             .store
@@ -5966,27 +6036,11 @@ impl KubernetesComputeDriver {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(SANDBOX_RUNTIME_RECONCILE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut first_tick = true;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
                         driver.reconcile_pending_sandbox_deletions().await;
                         driver.reconcile_sandbox_runtime_resources().await;
-                        // The Kubernetes watcher supplies the initial snapshot.
-                        if std::mem::take(&mut first_tick) {
-                            continue;
-                        }
-                        if let Ok(sandboxes) = driver.list_sandboxes().await {
-                            for sandbox in sandboxes {
-                                if tx.send(Ok(WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) },
-                                    )),
-                                })).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
                     }
                     () = tx.closed() => return,
                 }
@@ -6002,26 +6056,6 @@ impl KubernetesComputeDriver {
         }
     }
 
-    async fn watch_owned_sandbox(
-        &self,
-        client: &Client,
-        namespace: &str,
-        object: DynamicObject,
-    ) -> Result<Option<(String, Sandbox)>, KubernetesDriverError> {
-        if self
-            .owned_sandbox_id(&object)
-            .map_err(KubernetesDriverError::Message)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        Ok(
-            sandbox_from_object_with_sandbox_runtime_readiness(client, namespace, object)
-                .await
-                .ok(),
-        )
-    }
-
     async fn watch_sandboxes_single_namespace(&self) -> Result<WatchStream, String> {
         let namespace = self.config.namespace.clone();
         let agent_sandbox_api = self
@@ -6029,105 +6063,21 @@ impl KubernetesComputeDriver {
             .await?;
         let event_api: Api<KubeEventObj> = Api::namespaced(self.watch_client.clone(), &namespace);
         let watcher_config = watcher::Config::default().labels(&self.openshell_sandbox_selector());
-        let mut sandbox_stream = recovering_watcher_stream(
+        let sandbox_stream = recovering_watcher_stream(
             watcher::watcher(agent_sandbox_api.api, watcher_config),
             "sandbox-resource",
         )
         .boxed();
-        let mut event_stream = recovering_watcher_stream(
+        let event_stream = recovering_watcher_stream(
             watcher::watcher(event_api, watcher::Config::default()),
             "kubernetes-event",
         )
         .boxed();
-        let (tx, rx) = mpsc::channel(256);
-        self.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
-        let readiness_client = self.watch_client.clone();
-        let driver = self.clone();
-
-        tokio::spawn(async move {
-            let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
-            let mut agent_pod_to_id = std::collections::HashMap::<String, String>::new();
-
-            loop {
-                tokio::select! {
-                    event = sandbox_stream.next() => match event {
-                        Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            match driver.watch_owned_sandbox(&readiness_client, &namespace, obj).await {
-                                Ok(Some((kube_name, sandbox))) => {
-                                    update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
-                                    let event = WatchSandboxesEvent {
-                                        payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                            WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                        )),
-                                    };
-                                    if tx.send(Ok(event)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    let _ = tx.send(Err(error)).await;
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Event::Delete(obj)) => {
-                            if is_openshell_managed(&obj)
-                                && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                            {
-                                remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                        WatchSandboxesDeletedEvent { sandbox_id }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Event::Init | Event::InitDone) => {}
-                        None => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "sandbox watcher stream ended unexpectedly".to_string()
-                            ))).await;
-                            break;
-                        }
-                    },
-                    event = event_stream.next() => match event {
-                        Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Some((sandbox_id, event)) = map_kube_event_to_platform(
-                                &sandbox_name_to_id,
-                                &agent_pod_to_id,
-                                &obj,
-                            ) {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
-                                        WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Event::Delete(_)) => {}
-                        Some(Event::Init | Event::InitDone) => {
-                            debug!(namespace = %namespace, "Kubernetes event watcher restarted");
-                        }
-                        None => {
-                            let _ = tx.send(Err(KubernetesDriverError::Message(
-                                "kubernetes event watcher stream ended".to_string()
-                            ))).await;
-                            break;
-                        }
-                    },
-                    () = tx.closed() => break,
-                }
-            }
-        });
-
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        Ok(sandbox_watch_stream(
+            sandbox_stream,
+            Some(event_stream),
+            self.clone(),
+        ))
     }
 
     async fn watch_sandboxes_cluster_wide(&self) -> Result<WatchStream, String> {
@@ -6144,12 +6094,7 @@ impl KubernetesComputeDriver {
         )
         .boxed();
 
-        Ok(cluster_wide_watch_stream(
-            sandbox_stream,
-            self.config.namespace.clone(),
-            self.watch_client.clone(),
-            self.clone(),
-        ))
+        Ok(sandbox_watch_stream(sandbox_stream, None, self.clone()))
     }
     /// Environment that lets a supervisor export spans, joining the current
     /// trace, OCSF events, and relayed workload traces, identifying the
@@ -6585,56 +6530,304 @@ fn sandbox_runtime_readiness_transition_patch(
     })
 }
 
-fn cluster_wide_watch_stream<S>(
-    mut sandbox_stream: S,
-    default_namespace: String,
-    readiness_client: Client,
+#[derive(Default)]
+struct WatchPlatformIndexes {
+    sandbox_names: std::collections::HashMap<String, String>,
+    agent_pods: std::collections::HashMap<String, String>,
+}
+
+struct SandboxWatch {
+    tx: mpsc::Sender<Result<WatchSandboxesEvent, KubernetesDriverError>>,
+    reported: BTreeMap<String, ReportedSandbox>,
+    deleted: HashSet<(String, String, String)>,
+    indexes: Option<WatchPlatformIndexes>,
+}
+
+struct ReportedSandbox {
+    namespace: String,
+    name: String,
+    uid: String,
+}
+
+type WatchPermit<'a> = mpsc::Permit<'a, Result<WatchSandboxesEvent, KubernetesDriverError>>;
+
+enum WatchSend<'a> {
+    Wait,
+    Reserved(WatchPermit<'a>),
+}
+
+struct WatchSandbox {
+    identity: (String, String, String),
+    object: DynamicObject,
+}
+
+impl SandboxWatch {
+    fn owned_sandbox(
+        &self,
+        driver: &KubernetesComputeDriver,
+        object: DynamicObject,
+    ) -> Result<Option<WatchSandbox>, String> {
+        let Some((sandbox_id, namespace, uid)) = driver.owned_sandbox_identity(&object)? else {
+            return Ok(None);
+        };
+        let identity = (sandbox_id, namespace.to_owned(), uid.to_owned());
+        Ok(Some(WatchSandbox { identity, object }))
+    }
+
+    async fn publish_sandbox(
+        &mut self,
+        driver: &KubernetesComputeDriver,
+        object: DynamicObject,
+        send: WatchSend<'_>,
+    ) -> Result<(), String> {
+        let Some(sandbox) = self.owned_sandbox(driver, object)? else {
+            return Ok(());
+        };
+        if self.deleted.contains(&sandbox.identity) {
+            return Ok(());
+        }
+        let (sandbox_id, namespace, uid) = &sandbox.identity;
+        // A queued Apply can still match its old owner after a replacement was reported.
+        if matches!(send, WatchSend::Wait)
+            && self
+                .reported
+                .get(sandbox_id)
+                .is_some_and(|prior| prior.namespace != *namespace || prior.uid != *uid)
+        {
+            match driver.lookup_owned_sandbox(sandbox_id).await {
+                Ok(Some(current))
+                    if current.metadata.namespace.as_deref() == Some(namespace.as_str())
+                        && current.metadata.uid.as_deref() == Some(uid.as_str()) => {}
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    warn!(%sandbox_id, %error, "could not verify Sandbox UID change");
+                    return Ok(());
+                }
+            }
+        }
+        self.publish_owned_sandbox(driver, sandbox, send).await;
+        Ok(())
+    }
+
+    async fn publish_owned_sandbox(
+        &mut self,
+        driver: &KubernetesComputeDriver,
+        sandbox: WatchSandbox,
+        send: WatchSend<'_>,
+    ) {
+        let WatchSandbox { identity, object } = sandbox;
+        let (sandbox_id, namespace, uid) = &identity;
+        let permit = match send {
+            WatchSend::Wait => self.tx.reserve().await.ok(),
+            WatchSend::Reserved(permit) => Some(permit),
+        };
+        let Some(permit) = permit else {
+            return;
+        };
+        let Ok((name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.watch_client,
+            namespace,
+            object,
+        )
+        .await
+        else {
+            return;
+        };
+        if let Some(indexes) = &mut self.indexes {
+            if self
+                .reported
+                .get(sandbox_id)
+                .is_some_and(|prior| prior.namespace != *namespace || prior.uid != *uid)
+            {
+                remove_indexes(
+                    &mut indexes.sandbox_names,
+                    &mut indexes.agent_pods,
+                    sandbox_id,
+                );
+            }
+            update_indexes(
+                &mut indexes.sandbox_names,
+                &mut indexes.agent_pods,
+                &name,
+                &sandbox,
+            );
+        }
+        permit.send(Ok(WatchSandboxesEvent {
+            payload: Some(watch_sandboxes_event::Payload::Sandbox(
+                WatchSandboxesSandboxEvent {
+                    sandbox: Some(sandbox),
+                },
+            )),
+        }));
+        // A current snapshot can find the same UID after a selector change.
+        self.deleted.remove(&identity);
+        let (sandbox_id, namespace, uid) = identity;
+        self.reported.insert(
+            sandbox_id,
+            ReportedSandbox {
+                namespace,
+                name,
+                uid,
+            },
+        );
+    }
+
+    async fn handle_delete(&mut self, driver: &KubernetesComputeDriver, object: &DynamicObject) {
+        if is_openshell_managed(object)
+            && let Some((sandbox_id, namespace, uid)) = sandbox_cr_identity(object)
+            && self
+                .reported
+                .get(&sandbox_id)
+                .is_some_and(|reported| reported.namespace == namespace && reported.uid == uid)
+        {
+            self.recheck_deletion(driver, &sandbox_id, None).await;
+        }
+    }
+
+    async fn recheck_deletion(
+        &mut self,
+        driver: &KubernetesComputeDriver,
+        sandbox_id: &str,
+        reserved: Option<WatchPermit<'_>>,
+    ) {
+        let Ok(_guard) = driver.lifecycle_lock(sandbox_id).try_lock_owned() else {
+            return;
+        };
+        let current = match driver.lookup_owned_sandbox(sandbox_id).await {
+            Ok(current) => current,
+            Err(error) => {
+                warn!(%sandbox_id, %error, "could not recheck Sandbox deletion");
+                return;
+            }
+        };
+        let tx = self.tx.clone();
+        let Some(permit) = reserved.or_else(|| tx.try_reserve().ok()) else {
+            return;
+        };
+        if let Some(object) = current {
+            if let Err(error) = self
+                .publish_sandbox(driver, object, WatchSend::Reserved(permit))
+                .await
+            {
+                warn!(%sandbox_id, %error, "could not publish Sandbox after deletion recheck");
+            }
+            return;
+        }
+        let Some(reported) = self.reported.get(sandbox_id) else {
+            return;
+        };
+        match driver
+            .sandbox_uid_exists(&reported.namespace, Some(&reported.name), &reported.uid)
+            .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                warn!(%sandbox_id, %error, "could not verify reported Sandbox UID is absent");
+                return;
+            }
+        }
+        permit.send(Ok(WatchSandboxesEvent {
+            payload: Some(watch_sandboxes_event::Payload::Deleted(
+                WatchSandboxesDeletedEvent {
+                    sandbox_id: sandbox_id.to_owned(),
+                },
+            )),
+        }));
+        if let Some(ReportedSandbox { namespace, uid, .. }) = self.reported.remove(sandbox_id) {
+            self.deleted.insert((sandbox_id.to_owned(), namespace, uid));
+        }
+        if let Some(indexes) = &mut self.indexes {
+            remove_indexes(
+                &mut indexes.sandbox_names,
+                &mut indexes.agent_pods,
+                sandbox_id,
+            );
+        }
+    }
+
+    async fn publish_snapshot(&mut self, driver: &KubernetesComputeDriver) -> Result<(), String> {
+        let objects = driver
+            .list_sandbox_objects(&driver.openshell_sandbox_selector())
+            .await?;
+        self.deleted.retain(|(sandbox_id, namespace, uid)| {
+            match driver
+                .confidential
+                .store
+                .workspace_owner_matches(sandbox_id, namespace, uid)
+            {
+                Ok(owned) => owned,
+                Err(error) => {
+                    warn!(%sandbox_id, %error, "could not check owner cleanup for deleted Sandbox");
+                    true
+                }
+            }
+        });
+        let mut live = Vec::new();
+        for object in objects {
+            if let Some(sandbox) = self.owned_sandbox(driver, object)? {
+                live.push(sandbox);
+            }
+        }
+        let present: HashSet<_> = live.iter().map(|sandbox| &sandbox.identity.0).collect();
+        let missing: Vec<_> = self
+            .reported
+            .keys()
+            .filter(|id| !present.contains(*id))
+            .cloned()
+            .collect();
+        // A live snapshot could consume the only free slot in every sweep.
+        // Reserve space for each missing ID before taking its lifecycle gate.
+        let tx = self.tx.clone();
+        for sandbox_id in missing {
+            let Ok(permit) = tx.reserve().await else {
+                return Ok(());
+            };
+            self.recheck_deletion(driver, &sandbox_id, Some(permit))
+                .await;
+        }
+        for sandbox in live {
+            self.publish_owned_sandbox(driver, sandbox, WatchSend::Wait)
+                .await;
+        }
+        Ok(())
+    }
+}
+
+const SANDBOX_WATCH_CAPACITY: usize = 256;
+
+fn sandbox_watch_stream(
+    mut sandbox_stream: futures::stream::BoxStream<'static, Event<DynamicObject>>,
+    mut event_stream: Option<futures::stream::BoxStream<'static, Event<KubeEventObj>>>,
     driver: KubernetesComputeDriver,
-) -> WatchStream
-where
-    S: Stream<Item = Event<DynamicObject>> + Send + Unpin + 'static,
-{
-    let (tx, rx) = mpsc::channel(256);
+) -> WatchStream {
+    let (tx, rx) = mpsc::channel(SANDBOX_WATCH_CAPACITY);
     driver.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
 
     tokio::spawn(async move {
+        let mut watch = SandboxWatch {
+            tx: tx.clone(),
+            reported: BTreeMap::new(),
+            deleted: HashSet::new(),
+            indexes: event_stream
+                .as_ref()
+                .map(|_| WatchPlatformIndexes::default()),
+        };
+        let mut interval = tokio::time::interval(SANDBOX_RUNTIME_RECONCILE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The Kubernetes watcher supplies the initial snapshot.
+        interval.tick().await;
         loop {
             tokio::select! {
                 event = sandbox_stream.next() => match event {
-                    Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                        let ns = obj.metadata.namespace.clone()
-                            .unwrap_or_else(|| default_namespace.clone());
-                        match driver.watch_owned_sandbox(&readiness_client, &ns, obj).await {
-                            Ok(Some((_kube_name, sandbox))) => {
-                                let event = WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
-                                    )),
-                                };
-                                if tx.send(Ok(event)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                let _ = tx.send(Err(error)).await;
-                                break;
-                            }
+                    Some(Event::Apply(object) | Event::InitApply(object)) => {
+                        if let Err(error) = watch.publish_sandbox(&driver, object, WatchSend::Wait).await {
+                            let _ = tx.send(Err(KubernetesDriverError::Message(error))).await;
+                            break;
                         }
                     }
-                    Some(Event::Delete(obj)) => {
-                        if is_openshell_managed(&obj)
-                            && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
-                        {
-                            let event = WatchSandboxesEvent {
-                                payload: Some(watch_sandboxes_event::Payload::Deleted(
-                                    WatchSandboxesDeletedEvent { sandbox_id }
-                                )),
-                            };
-                            if tx.send(Ok(event)).await.is_err() {
-                                break;
-                            }
-                        }
+                    Some(Event::Delete(object)) => {
+                        watch.handle_delete(&driver, &object).await;
                     }
                     Some(Event::Init | Event::InitDone) => {}
                     None => {
@@ -6644,6 +6837,43 @@ where
                         break;
                     }
                 },
+                event = async {
+                    match &mut event_stream {
+                        Some(stream) => stream.next().await,
+                        None => futures::future::pending().await,
+                    }
+                } => match event {
+                    Some(Event::Apply(object) | Event::InitApply(object)) => {
+                        let indexes = watch.indexes.as_ref().expect("Kubernetes event watcher indexes");
+                        if let Some((sandbox_id, event)) = map_kube_event_to_platform(
+                            &indexes.sandbox_names, &indexes.agent_pods, &object,
+                        ) {
+                            let event = WatchSandboxesEvent {
+                                payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
+                                    WatchSandboxesPlatformEvent { sandbox_id, event: Some(event) }
+                                )),
+                            };
+                            if tx.send(Ok(event)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Event::Delete(_)) => {}
+                    Some(Event::Init | Event::InitDone) => {
+                        debug!(namespace = %driver.config.namespace, "Kubernetes event watcher restarted");
+                    }
+                    None => {
+                        let _ = tx.send(Err(KubernetesDriverError::Message(
+                            "kubernetes event watcher stream ended".to_string()
+                        ))).await;
+                        break;
+                    }
+                },
+                _ = interval.tick() => {
+                    if let Err(error) = watch.publish_snapshot(&driver).await {
+                        warn!(%error, "could not publish Sandbox watch snapshot");
+                    }
+                }
                 () = tx.closed() => break,
             }
         }
@@ -6913,6 +7143,14 @@ fn select_expected_sandbox_runtime(
         ));
     }
     Ok(object)
+}
+
+fn sandbox_cr_identity(object: &DynamicObject) -> Option<SandboxCrIdentity<'_>> {
+    Some((
+        sandbox_id_from_object(object).ok()?,
+        object.metadata.namespace.as_deref()?,
+        object.metadata.uid.as_deref()?,
+    ))
 }
 
 fn sandbox_id_from_object(obj: &DynamicObject) -> Result<String, String> {
@@ -9698,6 +9936,7 @@ mod tests {
             "metadata": {
                 "name": "sandbox-cr",
                 "namespace": "openshell",
+                "uid": "cr-uid",
                 "resourceVersion": "42",
                 "labels": {
                     LABEL_SANDBOX_ID: "sandbox-id",
@@ -9797,6 +10036,11 @@ mod tests {
             .set(SANDBOX_VERSION_V1BETA1)
             .expect("set test Sandbox API version");
 
+        driver
+            .confidential
+            .store
+            .record_workspace_owner("sandbox-id", "openshell", "cr-uid")
+            .unwrap();
         driver.reconcile_sandbox_runtime_resources().await;
 
         assert!(steps.lock().unwrap().is_empty());
@@ -10425,19 +10669,25 @@ mod tests {
     type WatchTestApi = (
         KubernetesComputeDriver,
         Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        mpsc::Sender<serde_json::Value>,
+        Vec<mpsc::Sender<serde_json::Value>>,
+        Arc<tokio::sync::Notify>,
     );
 
-    fn watch_test_api(workspace_mode: WorkspaceMode) -> WatchTestApi {
+    fn watch_test_api(workspace_mode: WorkspaceMode, subscriptions: usize) -> WatchTestApi {
         use http_body_util::{BodyExt as _, StreamBody};
 
         let live = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (send_event, events) = mpsc::channel::<serde_json::Value>(16);
-        let events = Arc::new(std::sync::Mutex::new(Some(events)));
+        let (senders, events): (Vec<_>, VecDeque<_>) = (0..subscriptions)
+            .map(|_| mpsc::channel::<serde_json::Value>(16))
+            .unzip();
+        let events = Arc::new(std::sync::Mutex::new(events));
+        let rechecked = Arc::new(tokio::sync::Notify::new());
         let api_live = live.clone();
+        let api_rechecked = rechecked.clone();
         let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
             let live = api_live.clone();
             let events = events.clone();
+            let rechecked = api_rechecked.clone();
             async move {
                 let path = request.uri().path();
                 let is_watch = request
@@ -10445,7 +10695,7 @@ mod tests {
                     .query()
                     .is_some_and(|q| q.split('&').any(|field| field == "watch=true"));
                 let response = if path.ends_with("/sandboxes") && is_watch {
-                    let stream = ReceiverStream::new(events.lock().unwrap().take().unwrap());
+                    let stream = ReceiverStream::new(events.lock().unwrap().pop_front().unwrap());
                     http::Response::new(
                         StreamBody::new(stream.map(|event| {
                             Ok::<_, kube::Error>(hyper::body::Frame::data(bytes::Bytes::from(
@@ -10458,6 +10708,13 @@ mod tests {
                     http::Response::new(StreamBody::new(futures::stream::pending()).boxed_unsync())
                 } else {
                     let response = if path.ends_with("/sandboxes") {
+                        if request
+                            .uri()
+                            .query()
+                            .is_some_and(|q| q.contains("sandbox-id"))
+                        {
+                            rechecked.notify_one();
+                        }
                         kube_test_response(
                             http::StatusCode::OK,
                             serde_json::json!({
@@ -10492,13 +10749,14 @@ mod tests {
         driver.client = Client::new(service, "openshell");
         driver.watch_client = driver.client.clone();
         driver.config.workspace_mode = workspace_mode;
-        (driver, live, send_event)
+        (driver, live, senders, rechecked)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_and_watch_filter_unregistered_uids_without_the_publication_lock() {
         for mode in [WorkspaceMode::Shared, WorkspaceMode::Managed] {
-            let (mut driver, live, events) = watch_test_api(mode);
+            let (mut driver, live, mut events, _) = watch_test_api(mode, 1);
+            let events = events.pop().unwrap();
             driver.config.sandbox_runtime.app_listener.common.enabled = true;
             let mut unregistered = read_test_sandbox("unregistered");
             unregistered["metadata"]["labels"][LABEL_SANDBOX_NAME] = "unregistered".into();
@@ -10599,12 +10857,532 @@ mod tests {
                         .to_string()
                         .contains("store serialization")
                 );
+                std::fs::rename(
+                    state.join("workspace-owners"),
+                    state.join("unavailable-owners"),
+                )
+                .unwrap();
+                assert!(
+                    driver
+                        .list_sandboxes()
+                        .await
+                        .unwrap_err()
+                        .contains("bootstrap store IO")
+                );
             });
             tokio::time::timeout(Duration::from_secs(5), check)
                 .await
                 .expect("reads and watch must complete while publication is locked")
                 .unwrap();
         }
+    }
+
+    async fn send_test_watch_event(
+        events: &mpsc::Sender<serde_json::Value>,
+        kind: &str,
+        object: &serde_json::Value,
+    ) {
+        events
+            .send(serde_json::json!({"type":kind, "object":object}))
+            .await
+            .unwrap();
+    }
+
+    async fn next_watch_payload(stream: &mut WatchStream) -> watch_sandboxes_event::Payload {
+        tokio::time::timeout(SANDBOX_RUNTIME_RECONCILE_INTERVAL * 2, stream.next())
+            .await
+            .expect("watch did not deliver the expected event")
+            .unwrap()
+            .unwrap()
+            .payload
+            .unwrap()
+    }
+
+    async fn expect_watch_sandbox(stream: &mut WatchStream, name: &str) {
+        let watch_sandboxes_event::Payload::Sandbox(event) = next_watch_payload(stream).await
+        else {
+            panic!("expected Sandbox({name})");
+        };
+        assert_eq!(event.sandbox.unwrap().name, name);
+    }
+
+    async fn expect_watch_deleted(stream: &mut WatchStream) {
+        let watch_sandboxes_event::Payload::Deleted(event) = next_watch_payload(stream).await
+        else {
+            panic!("expected Deleted");
+        };
+        assert_eq!(event.sandbox_id, "sandbox-id");
+    }
+
+    async fn expect_no_watch_event(stream: &mut WatchStream) {
+        assert!(
+            tokio::time::timeout(SANDBOX_RUNTIME_RECONCILE_INTERVAL * 2, stream.next())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watches_ignore_unregistered_events_and_each_deliver_one_normal_delete() {
+        for mode in [WorkspaceMode::Shared, WorkspaceMode::Managed] {
+            let (driver, live, events, _) = watch_test_api(mode, 2);
+            let gate = driver.lifecycle_lock("sandbox-id").lock_owned().await;
+            let _other_gate = driver.lifecycle_lock("other-sandbox").lock_owned().await;
+            let store = &driver.confidential.store;
+            store
+                .record_workspace_owner("sandbox-id", "openshell", "old-uid")
+                .unwrap();
+            let old = read_test_sandbox("old-uid");
+            let mut unregistered = read_test_sandbox("unregistered-uid");
+            unregistered["metadata"]["labels"][LABEL_SANDBOX_NAME] = "unregistered".into();
+            *live.lock().unwrap() = vec![old.clone()];
+
+            let mut watches = [
+                driver.watch_sandboxes().await.unwrap(),
+                driver.watch_sandboxes().await.unwrap(),
+            ];
+            for stream in &mut watches {
+                expect_watch_sandbox(stream, "sandbox-name").await;
+            }
+
+            let mut other = read_test_sandbox("other-uid");
+            other["metadata"]["labels"][LABEL_SANDBOX_ID] = "other-sandbox".into();
+            other["metadata"]["labels"][LABEL_SANDBOX_NAME] = "other".into();
+            store
+                .record_workspace_owner("other-sandbox", "openshell", "other-uid")
+                .unwrap();
+            drop(gate);
+            for events in &events {
+                send_test_watch_event(events, "ADDED", &unregistered).await;
+                send_test_watch_event(events, "DELETED", &unregistered).await;
+                send_test_watch_event(events, "ADDED", &other).await;
+            }
+            for stream in &mut watches {
+                expect_watch_sandbox(stream, "other").await;
+            }
+
+            live.lock().unwrap().clear();
+            for events in &events {
+                send_test_watch_event(events, "DELETED", &old).await;
+            }
+            for stream in &mut watches {
+                expect_watch_deleted(stream).await;
+            }
+            for events in &events {
+                send_test_watch_event(events, "DELETED", &old).await;
+            }
+            for stream in &mut watches {
+                expect_no_watch_event(stream).await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_reports_a_live_replacement_before_its_apply_arrives() {
+        for mode in [WorkspaceMode::Shared, WorkspaceMode::Managed] {
+            let (driver, live, events, rechecked) = watch_test_api(mode, 1);
+            let gate = driver.lifecycle_lock("sandbox-id").lock_owned().await;
+            let store = &driver.confidential.store;
+            store
+                .record_workspace_owner("sandbox-id", "openshell", "old-uid")
+                .unwrap();
+            let old = read_test_sandbox("old-uid");
+            *live.lock().unwrap() = vec![old.clone()];
+            let mut stream = driver.watch_sandboxes().await.unwrap();
+            expect_watch_sandbox(&mut stream, "sandbox-name").await;
+            let mut replacement = read_test_sandbox("replacement-uid");
+            replacement["metadata"]["labels"][LABEL_SANDBOX_NAME] = "replacement".into();
+            store
+                .record_workspace_owner("sandbox-id", "openshell", "replacement-uid")
+                .unwrap();
+            *live.lock().unwrap() = vec![replacement.clone()];
+            drop(gate);
+            send_test_watch_event(&events[0], "DELETED", &old).await;
+
+            tokio::time::timeout(Duration::from_secs(5), rechecked.notified())
+                .await
+                .unwrap();
+            expect_watch_sandbox(&mut stream, "replacement").await;
+            send_test_watch_event(&events[0], "DELETED", &old).await;
+
+            let mut latest = read_test_sandbox("latest-uid");
+            latest["metadata"]["labels"][LABEL_SANDBOX_NAME] = "latest".into();
+            store
+                .record_workspace_owner("sandbox-id", "openshell", "latest-uid")
+                .unwrap();
+            *live.lock().unwrap() = vec![latest.clone()];
+            // This UID first reaches the subscriber through the periodic snapshot.
+            expect_watch_sandbox(&mut stream, "latest").await;
+            live.lock().unwrap().clear();
+            send_test_watch_event(&events[0], "DELETED", &latest).await;
+            tokio::time::timeout(Duration::from_secs(5), expect_watch_deleted(&mut stream))
+                .await
+                .expect("a UID published by the snapshot must match a watch deletion");
+            expect_no_watch_event(&mut stream).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_watch_snapshot_rechecks_a_vanished_replacement() {
+        for mode in [WorkspaceMode::Shared, WorkspaceMode::Managed] {
+            for registered in [false, true] {
+                let (driver, live, events, _) = watch_test_api(mode, 1);
+                let creation = driver.lifecycle_lock("sandbox-id").lock_owned().await;
+                let other_gate = driver.lifecycle_lock("other-sandbox").lock_owned().await;
+                let store = &driver.confidential.store;
+                let old = read_test_sandbox("old-uid");
+                store
+                    .record_workspace_owner("sandbox-id", "openshell", "old-uid")
+                    .unwrap();
+                *live.lock().unwrap() = vec![old.clone()];
+                let mut stream = driver.watch_sandboxes().await.unwrap();
+                expect_watch_sandbox(&mut stream, "sandbox-name").await;
+
+                let mut other = read_test_sandbox("other-uid");
+                other["metadata"]["labels"][LABEL_SANDBOX_ID] = "other-sandbox".into();
+                other["metadata"]["labels"][LABEL_SANDBOX_NAME] = "other".into();
+                store
+                    .record_workspace_owner("other-sandbox", "openshell", "other-uid")
+                    .unwrap();
+                let replacement = read_test_sandbox("replacement-uid");
+                *live.lock().unwrap() = vec![replacement.clone()];
+                send_test_watch_event(&events[0], "DELETED", &old).await;
+                send_test_watch_event(&events[0], "ADDED", &other).await;
+                expect_watch_sandbox(&mut stream, "other").await;
+
+                if registered {
+                    store
+                        .record_workspace_owner("sandbox-id", "openshell", "replacement-uid")
+                        .unwrap();
+                }
+                live.lock().unwrap().clear();
+                send_test_watch_event(&events[0], "DELETED", &replacement).await;
+                expect_no_watch_event(&mut stream).await;
+                drop(creation);
+
+                expect_watch_deleted(&mut stream).await;
+                expect_no_watch_event(&mut stream).await;
+                drop(other_gate);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_watch_subscriber_leaves_stop_and_authorization_recovery_unblocked() {
+        for mode in [WorkspaceMode::Shared, WorkspaceMode::Managed] {
+            let (mut driver, live, events, rechecked) = watch_test_api(mode, 1);
+            let (temp, serving, _) = attach_delete_test_workspace(&mut driver);
+            let gate = driver.lifecycle_lock("sandbox-id").lock_owned().await;
+            let mut old = read_test_sandbox("old-uid");
+            old["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION] =
+                "invalid".into();
+            *live.lock().unwrap() = vec![old.clone()];
+            let mut stream = driver.watch_sandboxes().await.unwrap();
+            expect_watch_sandbox(&mut stream, "sandbox-name").await;
+            for _ in 0..SANDBOX_WATCH_CAPACITY {
+                send_test_watch_event(&events[0], "MODIFIED", &old).await;
+            }
+            live.lock().unwrap().clear();
+            drop(gate);
+            send_test_watch_event(&events[0], "DELETED", &old).await;
+            tokio::time::timeout(Duration::from_secs(5), rechecked.notified())
+                .await
+                .unwrap();
+
+            let stop =
+                tokio::time::timeout(Duration::from_secs(5), driver.stop_sandbox("sandbox-id"))
+                    .await
+                    .expect("a full subscriber must release the lifecycle gate");
+            assert!(matches!(stop, Err(KubernetesDriverError::NotFound)));
+            assert!(!serving.exists());
+
+            let store = &driver.confidential.store;
+            let replacement_serving = publish_replacement_test_workspace(&temp, store);
+            store
+                .begin_delete("sandbox-id", "openshell", "replacement-uid", None)
+                .unwrap();
+            tokio::time::timeout(SANDBOX_RUNTIME_RECONCILE_INTERVAL * 2, async {
+                while replacement_serving.exists() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .expect("authorization recovery must run while the subscriber is full");
+
+            for _ in 0..SANDBOX_WATCH_CAPACITY {
+                expect_watch_sandbox(&mut stream, "sandbox-name").await;
+            }
+            expect_watch_deleted(&mut stream).await;
+            expect_no_watch_event(&mut stream).await;
+            drop(stream);
+            std::fs::remove_dir_all(temp).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_snapshot_uses_the_next_free_slot_for_deletion() {
+        let (driver, live, _, _) = watch_test_api(WorkspaceMode::Shared, 0);
+        let store = &driver.confidential.store;
+        store
+            .record_workspace_owner("sandbox-id", "openshell", "old-uid")
+            .unwrap();
+        store
+            .record_workspace_owner("other-sandbox", "openshell", "other-uid")
+            .unwrap();
+        let old = serde_json::from_value(read_test_sandbox("old-uid")).unwrap();
+        let mut other = read_test_sandbox("other-uid");
+        other["metadata"]["labels"][LABEL_SANDBOX_ID] = "other-sandbox".into();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut watch = SandboxWatch {
+            tx,
+            reported: BTreeMap::new(),
+            deleted: HashSet::new(),
+            indexes: None,
+        };
+        watch
+            .publish_sandbox(&driver, old, WatchSend::Wait)
+            .await
+            .unwrap();
+        *live.lock().unwrap() = vec![other];
+
+        let subscribe = async {
+            assert!(matches!(
+                rx.recv().await.unwrap().unwrap().payload,
+                Some(watch_sandboxes_event::Payload::Sandbox(_))
+            ));
+            // The single free slot must go to the deletion even with a live Sandbox to publish.
+            let payload = rx.recv().await.unwrap().unwrap().payload;
+            let Some(watch_sandboxes_event::Payload::Deleted(event)) = payload else {
+                panic!("the live Sandbox took the deletion's slot");
+            };
+            assert_eq!(event.sandbox_id, "sandbox-id");
+            assert!(matches!(
+                rx.recv().await.unwrap().unwrap().payload,
+                Some(watch_sandboxes_event::Payload::Sandbox(_))
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(watch.publish_snapshot(&driver), subscribe)
+                .0
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_ignores_a_late_apply_after_confirmed_deletion() {
+        let (driver, _, _, _) = watch_test_api(WorkspaceMode::Shared, 0);
+        let store = &driver.confidential.store;
+        store
+            .record_workspace_owner("sandbox-id", "openshell", "old-uid")
+            .unwrap();
+        let old: DynamicObject = serde_json::from_value(read_test_sandbox("old-uid")).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut watch = SandboxWatch {
+            tx,
+            reported: BTreeMap::new(),
+            deleted: HashSet::new(),
+            indexes: None,
+        };
+        watch
+            .publish_sandbox(&driver, old.clone(), WatchSend::Wait)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap().payload,
+            Some(watch_sandboxes_event::Payload::Sandbox(_))
+        ));
+        watch.publish_snapshot(&driver).await.unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap().payload,
+            Some(watch_sandboxes_event::Payload::Deleted(_))
+        ));
+
+        // The owner deliberately outlives the first Deleted, just as it can in production.
+        assert!(
+            store
+                .workspace_owner_matches("sandbox-id", "openshell", "old-uid")
+                .unwrap()
+        );
+        watch
+            .publish_sandbox(&driver, old.clone(), WatchSend::Wait)
+            .await
+            .unwrap();
+        watch.handle_delete(&driver, &old).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let marker = store
+            .begin_delete("sandbox-id", "openshell", "old-uid", None)
+            .unwrap();
+        store.revoke_pending_delete(&marker).unwrap();
+        store.finish_delete(&marker).unwrap();
+        watch.publish_snapshot(&driver).await.unwrap();
+        assert!(watch.deleted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn selector_exit_keeps_a_live_uid_reported_and_authorized() {
+        const LIST: &str = "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes";
+        const CR: &str = "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
+        const PODS: &str = "/api/v1/namespaces/openshell/pods";
+        let mut selected = read_test_sandbox("old-uid");
+        selected["metadata"]["annotations"][ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION] =
+            "invalid".into();
+        let mut hidden = selected.clone();
+        hidden["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(LABEL_MANAGED_BY);
+        let list = |items| {
+            kube_test_response(
+                http::StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion":"agents.x-k8s.io/v1beta1", "kind":"SandboxList", "items":items
+                }),
+            )
+        };
+        let empty = || list(serde_json::json!([]));
+        let unavailable = || {
+            kube_test_response(
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"apiVersion":"v1", "kind":"Status", "status":"Failure", "reason":"ServiceUnavailable", "code":503}),
+            )
+        };
+        let (mut driver, steps) = delete_test_driver(vec![
+            (http::Method::GET, LIST, empty()),
+            (http::Method::GET, CR, unavailable()),
+            (http::Method::GET, LIST, empty()),
+            (
+                http::Method::GET,
+                CR,
+                kube_test_response(http::StatusCode::OK, hidden.clone()),
+            ),
+            (http::Method::GET, LIST, empty()),
+            (http::Method::GET, CR, unavailable()),
+            (http::Method::GET, LIST, empty()),
+            (
+                http::Method::GET,
+                CR,
+                kube_test_response(http::StatusCode::OK, hidden),
+            ),
+            (http::Method::GET, LIST, list(serde_json::json!([selected]))),
+            (http::Method::GET, LIST, empty()),
+            (
+                http::Method::GET,
+                CR,
+                kube_test_not_found("sandboxes", "sandbox-cr"),
+            ),
+            (http::Method::GET, LIST, empty()),
+            (
+                http::Method::GET,
+                CR,
+                kube_test_not_found("sandboxes", "sandbox-cr"),
+            ),
+            (http::Method::GET, LIST, empty()),
+            (
+                http::Method::GET,
+                PODS,
+                kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({"apiVersion":"v1", "kind":"PodList", "items":[]}),
+                ),
+            ),
+        ]);
+        let (temp, serving, _) = attach_delete_test_workspace(&mut driver);
+        let store = &driver.confidential.store;
+        record_delete_test_launch(store);
+        let object: DynamicObject = serde_json::from_value(selected).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut watch = SandboxWatch {
+            tx,
+            reported: BTreeMap::new(),
+            deleted: HashSet::new(),
+            indexes: None,
+        };
+        watch
+            .publish_sandbox(&driver, object.clone(), WatchSend::Wait)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap().payload,
+            Some(watch_sandboxes_event::Payload::Sandbox(_))
+        ));
+
+        for _ in 0..2 {
+            watch.handle_delete(&driver, &object).await;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(watch.reported["sandbox-id"].uid, "old-uid");
+        }
+        for _ in 0..2 {
+            driver.reconcile_pending_sandbox_deletions().await;
+            assert!(serving.exists());
+            assert!(store.pending_deletes().unwrap().is_empty());
+        }
+
+        watch.publish_snapshot(&driver).await.unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap().payload,
+            Some(watch_sandboxes_event::Payload::Sandbox(_))
+        ));
+        watch.handle_delete(&driver, &object).await;
+        watch.handle_delete(&driver, &object).await;
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap().payload,
+            Some(watch_sandboxes_event::Payload::Deleted(_))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        driver.reconcile_pending_sandbox_deletions().await;
+        assert!(!serving.exists());
+        assert!(store.workspace_owners().unwrap().is_empty());
+        assert!(steps.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_ignores_an_old_apply_after_reporting_a_replacement() {
+        let (driver, live, _, _) = watch_test_api(WorkspaceMode::Shared, 0);
+        let store = &driver.confidential.store;
+        for uid in ["old-uid", "replacement-uid"] {
+            store
+                .record_workspace_owner("sandbox-id", "openshell", uid)
+                .unwrap();
+        }
+        let old = serde_json::from_value::<DynamicObject>(read_test_sandbox("old-uid")).unwrap();
+        let mut replacement = read_test_sandbox("replacement-uid");
+        replacement["metadata"]["labels"][LABEL_SANDBOX_NAME] = "replacement".into();
+        let (tx, rx) = mpsc::channel(1);
+        let mut stream: WatchStream = Box::pin(ReceiverStream::new(rx));
+        let mut watch = SandboxWatch {
+            tx,
+            reported: BTreeMap::new(),
+            deleted: HashSet::new(),
+            indexes: None,
+        };
+        watch
+            .publish_sandbox(&driver, old.clone(), WatchSend::Wait)
+            .await
+            .unwrap();
+        expect_watch_sandbox(&mut stream, "sandbox-name").await;
+        *live.lock().unwrap() = vec![replacement];
+        watch.publish_snapshot(&driver).await.unwrap();
+        expect_watch_sandbox(&mut stream, "replacement").await;
+
+        watch
+            .publish_sandbox(&driver, old, WatchSend::Wait)
+            .await
+            .unwrap();
+        assert!(futures::FutureExt::now_or_never(stream.next()).is_none());
+        assert_eq!(watch.reported["sandbox-id"].uid, "replacement-uid");
     }
 
     #[test]
@@ -10959,7 +11737,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dependency_failure_revokes_authorization_even_if_suspension_fails() {
+    async fn dependency_failure_revokes_only_its_uid_even_if_suspension_fails() {
         let (mut driver, steps) = delete_test_driver(vec![(
             http::Method::PATCH,
             "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr",
@@ -10971,6 +11749,7 @@ mod tests {
             ),
         )]);
         let (temp, serving, bindings) = attach_delete_test_workspace(&mut driver);
+        let replacement = publish_replacement_test_workspace(&temp, &driver.confidential.store);
         assert!(serving.exists());
         let api = KubernetesComputeDriver::agent_sandbox_api(
             driver.client.clone(),
@@ -10982,7 +11761,8 @@ mod tests {
             .suspend_sandbox_runtime_after_dependency_failure(&api, &object)
             .await;
         assert!(!serving.exists());
-        assert_eq!(std::fs::read_dir(bindings).unwrap().count(), 0);
+        assert!(replacement.exists());
+        assert_eq!(std::fs::read_dir(bindings).unwrap().count(), 1);
         assert!(steps.lock().unwrap().is_empty());
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -11499,6 +12279,11 @@ mod tests {
             (
                 http::Method::GET,
                 LIST_PATH,
+                kube_test_response(http::StatusCode::OK, absent.clone()),
+            ),
+            (
+                http::Method::GET,
+                LIST_PATH,
                 kube_test_response(http::StatusCode::OK, absent),
             ),
             (
@@ -11557,6 +12342,42 @@ mod tests {
                 .unwrap()
                 .count(),
             0,
+        );
+        assert!(steps.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn periodic_delete_preserves_a_live_uid_when_cr_annotation_and_label_disagree() {
+        const LIST_PATH: &str = "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes";
+        let mut cr = delete_test_sandbox("old-uid");
+        cr["metadata"]["annotations"][LABEL_SANDBOX_ID] = "different-sandbox-id".into();
+        let list = serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1", "kind": "SandboxList", "items": [cr]
+        });
+        let (mut driver, steps) = delete_test_driver(
+            (0..2)
+                .map(|_| {
+                    (
+                        http::Method::GET,
+                        LIST_PATH,
+                        kube_test_response(http::StatusCode::OK, list.clone()),
+                    )
+                })
+                .collect(),
+        );
+        let (temp, serving, _) = attach_delete_test_workspace(&mut driver);
+
+        driver.reconcile_pending_sandbox_deletions().await;
+
+        assert!(serving.exists());
+        assert!(
+            driver
+                .confidential
+                .store
+                .pending_deletes()
+                .unwrap()
+                .is_empty()
         );
         assert!(steps.lock().unwrap().is_empty());
         std::fs::remove_dir_all(temp).unwrap();
@@ -11640,8 +12461,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn periodic_delete_preserves_replacement_uid_resources() {
+    async fn periodic_delete_retries_failed_revocation_on_the_next_pass() {
         const LIST_PATH: &str = "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes";
+        const PODS_PATH: &str = "/api/v1/namespaces/openshell/pods";
+        let absent = || {
+            kube_test_response(
+                http::StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion":"agents.x-k8s.io/v1beta1", "kind":"SandboxList", "items":[]
+                }),
+            )
+        };
+        let (mut driver, steps) = delete_test_driver(vec![
+            (http::Method::GET, LIST_PATH, absent()),
+            (http::Method::GET, LIST_PATH, absent()),
+            (http::Method::GET, LIST_PATH, absent()),
+            (
+                http::Method::GET,
+                PODS_PATH,
+                kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({
+                        "apiVersion":"v1", "kind":"PodList", "items":[]
+                    }),
+                ),
+            ),
+        ]);
+        let (temp, serving, _) = attach_delete_test_workspace(&mut driver);
+        let store = &driver.confidential.store;
+        store
+            .begin_delete("sandbox-id", "openshell", "old-uid", None)
+            .unwrap();
+        let renderer = temp.join("renderer.py");
+        std::fs::write(
+            &renderer,
+            concat!(
+                "from pathlib import Path\n",
+                "with Path(__file__).with_name('calls').open('a') as calls:\n",
+                "    calls.write('revoke\\n')\n",
+                "raise SystemExit(1)\n",
+            ),
+        )
+        .unwrap();
+
+        driver.reconcile_pending_sandbox_deletions().await;
+        assert!(!serving.exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.join("calls")).unwrap(),
+            "revoke\n"
+        );
+        assert_eq!(store.pending_deletes().unwrap().len(), 1);
+
+        std::fs::write(renderer, "# recovered\n").unwrap();
+        driver.reconcile_pending_sandbox_deletions().await;
+        assert!(store.pending_deletes().unwrap().is_empty());
+        assert!(steps.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn periodic_delete_retires_orphan_with_a_live_replacement_uid() {
+        const LIST_PATH: &str = "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes";
+        const CR_PATH: &str =
+            "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
         const PODS_PATH: &str = "/api/v1/namespaces/openshell/pods";
         let replacement_cr = serde_json::json!({
             "apiVersion":"agents.x-k8s.io/v1beta1", "kind":"Sandbox",
@@ -11662,6 +12544,11 @@ mod tests {
             ),
             (
                 http::Method::GET,
+                CR_PATH,
+                kube_test_response(http::StatusCode::OK, replacement_cr),
+            ),
+            (
+                http::Method::GET,
                 LIST_PATH,
                 kube_test_response(http::StatusCode::OK, live),
             ),
@@ -11670,15 +12557,58 @@ mod tests {
                 PODS_PATH,
                 kube_test_response(
                     http::StatusCode::OK,
-                    serde_json::json!({"apiVersion":"v1", "kind":"PodList", "items":[]}),
+                    serde_json::json!({
+                        "apiVersion":"v1", "kind":"PodList", "items":[{"metadata":{
+                            "name":"replacement-pod", "ownerReferences":[{
+                                "apiVersion":"agents.x-k8s.io/v1beta1", "kind":"Sandbox",
+                                "name":"sandbox-cr", "uid":"replacement-uid"
+                            }]
+                        }}]
+                    }),
                 ),
             ),
         ]);
         let (temp, old_serving, _) = attach_delete_test_workspace(&mut driver);
         let store = &driver.confidential.store;
+        record_delete_test_launch(store);
+        let replacement_serving = publish_replacement_test_workspace(&temp, store);
+        driver.reconcile_pending_sandbox_deletions().await;
+        assert!(!old_serving.exists());
+        assert!(replacement_serving.exists());
+        assert!(store.pending_deletes().unwrap().is_empty());
+        let owners = store.workspace_owners().unwrap();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].sandbox_cr_uid, "replacement-uid");
+        assert!(steps.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    fn record_delete_test_launch(store: &BootstrapStore) {
         store
-            .begin_delete("sandbox-id", "openshell", "old-uid", None)
+            .record_launch(&crate::launch::LaunchIntent {
+                sandbox_id: "sandbox-id".into(),
+                namespace: "openshell".into(),
+                sandbox_cr_uid: "old-uid".into(),
+                sandbox_name: "sandbox-name".into(),
+                main_process_spec: String::new(),
+                last_update: None,
+                updated_environment: None,
+                log_level: String::new(),
+                agent_uid: 1000,
+                agent_gid: 1000,
+                workload: Pod {
+                    metadata: ObjectMeta {
+                        name: Some("sandbox-cr".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                volume_claim_templates: serde_json::Value::Null,
+            })
             .unwrap();
+    }
+
+    fn publish_replacement_test_workspace(temp: &Path, store: &BootstrapStore) -> PathBuf {
         store
             .record_workspace_owner("sandbox-id", "openshell", "replacement-uid")
             .unwrap();
@@ -11694,18 +12624,10 @@ mod tests {
         let replacement = store
             .ensure_workspace_key("openshell", "replacement-uid", &"b".repeat(96))
             .unwrap();
-        let replacement_serving = temp
-            .join("repo")
+        temp.join("repo")
             .join(crate::bootstrap::staged_resource_key(
                 replacement.resource_path.strip_prefix("resource/").unwrap(),
-            ));
-        driver.reconcile_pending_sandbox_deletions().await;
-        assert!(!old_serving.exists());
-        assert!(replacement_serving.exists());
-        assert!(store.pending_deletes().unwrap().is_empty());
-        assert_eq!(store.workspace_owners().unwrap().len(), 1);
-        assert!(steps.lock().unwrap().is_empty());
-        std::fs::remove_dir_all(temp).unwrap();
+            ))
     }
 
     #[tokio::test]
@@ -12061,12 +12983,7 @@ mod tests {
         let stream = futures::stream::iter([Event::Apply(object)])
             .chain(futures::stream::pending())
             .boxed();
-        let mut outward = cluster_wide_watch_stream(
-            stream,
-            "default".into(),
-            driver.watch_client.clone(),
-            driver,
-        );
+        let mut outward = sandbox_watch_stream(stream, None, driver);
         let event = outward.next().await.unwrap().unwrap();
         let Some(watch_sandboxes_event::Payload::Sandbox(event)) = event.payload else {
             panic!("expected sandbox");
@@ -12105,12 +13022,7 @@ mod tests {
             .store
             .record_workspace_owner("sandbox-id", "recovered-namespace", "recovered-uid")
             .unwrap();
-        let mut outward = cluster_wide_watch_stream(
-            sandbox_stream,
-            "default".to_string(),
-            driver.watch_client.clone(),
-            driver,
-        );
+        let mut outward = sandbox_watch_stream(sandbox_stream, None, driver);
 
         let event = outward
             .next()

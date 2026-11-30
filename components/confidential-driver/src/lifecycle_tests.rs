@@ -42,6 +42,9 @@ mod lifecycle_reconciliation {
             operator_allowlist: None,
             confidential: test_confidential_profile(),
         };
+        driver.confidential.store
+            .record_workspace_owner("sandbox-1", "openshell", "cr-uid")
+            .unwrap();
         (driver, steps, Arc::default())
     }
 

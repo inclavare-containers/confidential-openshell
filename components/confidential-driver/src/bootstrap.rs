@@ -373,7 +373,7 @@ impl BootstrapStore {
         )?;
         validate_workspace_identity(namespace, uid)?;
         self.with_lock(|| {
-            if self.has_pending_delete_for_sandbox(sandbox_id)? {
+            if self.has_pending_delete(sandbox_id, uid)? {
                 return Err(StoreError::Revoked);
             }
             if self
@@ -499,7 +499,7 @@ impl BootstrapStore {
         validate_workspace_identity(&launch.namespace, &launch.sandbox_cr_uid)?;
         let path = self.launch_path(&launch.namespace, &launch.sandbox_cr_uid);
         self.with_lock(|| {
-            if self.has_pending_delete_for_sandbox(&launch.sandbox_id)? {
+            if self.has_pending_delete(&launch.sandbox_id, &launch.sandbox_cr_uid)? {
                 return Err(StoreError::Revoked);
             }
             self.record_workspace_owner_locked(
@@ -529,7 +529,7 @@ impl BootstrapStore {
         validate_sandbox(sandbox_id)?;
         validate_workspace_identity(namespace, uid)?;
         self.with_lock(|| {
-            if self.has_pending_delete_for_sandbox(sandbox_id)? {
+            if self.has_pending_delete(sandbox_id, uid)? {
                 return Err(StoreError::Revoked);
             }
             let launch: crate::launch::LaunchIntent =
@@ -550,7 +550,7 @@ impl BootstrapStore {
         next: &crate::launch::LaunchIntent,
     ) -> Result<()> {
         self.with_lock(|| {
-            if self.has_pending_delete_for_sandbox(&prior.sandbox_id)? {
+            if self.has_pending_delete(&prior.sandbox_id, &prior.sandbox_cr_uid)? {
                 return Err(StoreError::Revoked);
             }
             let path = self.launch_path(&prior.namespace, &prior.sandbox_cr_uid);
@@ -588,7 +588,7 @@ impl BootstrapStore {
         };
         let path = self.workload_environment(namespace, sandbox_cr_uid);
         self.with_lock(|| {
-            if self.has_pending_delete_for_sandbox(sandbox_id)? {
+            if self.has_pending_delete(sandbox_id, sandbox_cr_uid)? {
                 return Err(StoreError::Revoked);
             }
             // Keep cleanup discovery and env publication under one lock. A
@@ -615,7 +615,7 @@ impl BootstrapStore {
         validate_sandbox(sandbox_id)?;
         validate_workspace_identity(namespace, sandbox_cr_uid)?;
         self.with_lock(|| {
-            if self.has_pending_delete_for_sandbox(sandbox_id)? {
+            if self.has_pending_delete(sandbox_id, sandbox_cr_uid)? {
                 return Err(StoreError::Revoked);
             }
             let record: WorkloadEnvironment = serde_json::from_slice(&read_private(
@@ -685,7 +685,11 @@ impl BootstrapStore {
             Ok(owner) => Ok(owner.sandbox_id == sandbox_id
                 && owner.namespace == namespace
                 && owner.sandbox_cr_uid == uid),
-            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A missing owner is normal, but an unavailable owner directory is an error.
+                fs::metadata(path.parent().unwrap())?;
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -1275,7 +1279,7 @@ impl BootstrapStore {
             identity_sha256: identity.clone(),
         };
         let input = descriptor_input(&uri)?;
-        if self.has_pending_delete_for_sandbox(sandbox_id)? {
+        if self.has_pending_delete(sandbox_id, sandbox_cr_uid)? {
             return Err(StoreError::Revoked);
         }
         if self.tombstone(&identity).exists()
@@ -1613,9 +1617,10 @@ impl BootstrapStore {
         Ok(marker)
     }
 
-    fn has_pending_delete_for_sandbox(&self, sandbox_id: &str) -> Result<bool> {
+    fn has_pending_delete(&self, sandbox_id: &str, sandbox_cr_uid: &str) -> Result<bool> {
         for item in fs::read_dir(self.state.join("pending-deletes"))? {
-            if self.read_pending_delete(&item?.path())?.sandbox_id == sandbox_id {
+            let marker = self.read_pending_delete(&item?.path())?;
+            if marker.sandbox_id == sandbox_id && marker.sandbox_cr_uid == sandbox_cr_uid {
                 return Ok(true);
             }
         }
@@ -2792,7 +2797,13 @@ pathlib.Path(args[args.index('--output') + 1]).write_text('package policy\ndefau
             )
             .unwrap();
         store
-            .record_workspace_owner("sandbox-delete", "namespace", "replacement-uid")
+            .record_attempt(
+                "sandbox-delete",
+                "namespace",
+                "replacement-uid",
+                GENERATION,
+                &replacement_attempt,
+            )
             .unwrap();
         store
             .record_workspace_volume(
