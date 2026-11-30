@@ -1,0 +1,71 @@
+From f6ebdd8e49cbce50ada9c6edea553849d6aca457 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:38:14 +0800
+Subject: [PATCH] tests: synchronize the proxy dialer listener fixture
+
+Send the reopened listener and any listen error through a channel. The
+dialer test can then close the listener and connection without racing
+the goroutine or closing a nil connection.
+
+Upstream-Status: Pending
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../pkg/adaptor/proxy/proxy_test.go           | 34 +++++++++----------
+ 1 file changed, 16 insertions(+), 18 deletions(-)
+
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go
+index 5a67ed30..b2afcc80 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go
+@@ -148,35 +148,33 @@ func TestDialerSuccess(t *testing.T) {
+ 
+ 		require.NoError(t, listener.Close(), "expect no error closing listener")
+ 
+-		listenerErrCh := make(chan error)
++		type listenerResult struct {
++			listener net.Listener
++			err      error
++		}
++		listenerCh := make(chan listenerResult, 1)
+ 		go func() {
+-			defer close(listenerErrCh)
+-
+ 			time.Sleep(testTimeout250)
+ 
+-			var err error
+ 			// Open the same port
+-			listener, err = net.Listen(testNetworkTCP, address)
+-			if err != nil {
+-				listenerErrCh <- err
+-			}
++			reopened, err := net.Listen(testNetworkTCP, address)
++			listenerCh <- listenerResult{listener: reopened, err: err}
+ 		}()
+ 
+ 		conn, err := p.dial(context.Background(), address)
+-		if err == nil {
+-			listener.Close()
+-			break
+-		}
+-		defer conn.Close()
+-
+-		if e := <-listenerErrCh; e != nil {
++		result := <-listenerCh
++		if result.err != nil {
+ 			// A rare case occurs. Retry the test.
+-			t.Logf("%v", e)
++			if conn != nil {
++				require.NoError(t, conn.Close())
++			}
++			t.Logf("%v", result.err)
+ 			continue
+ 		}
+ 
+-		listener.Close()
+-		assert.NoError(t, err, "expect no error dialing")
++		defer result.listener.Close()
++		require.NoError(t, err, "expect no error dialing")
++		require.NoError(t, conn.Close())
+ 		break
+ 	}
+ }
