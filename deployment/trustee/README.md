@@ -20,16 +20,17 @@ exclusive management of its KBS resource policy and named AS `openshell-tdx_cpu`
 policy. The KBS selector `openshell-tdx` selects the `openshell-tdx` policy set;
 AS adds the `_cpu` TEE-class suffix when selecting its CPU policy.
 
-For the bundled deployment, `./cos trustee install` creates a P-256 management
-identity and configures KBS to verify its JWTs with scoped endpoint ACLs.
-`./cos trustee start` verifies the HTTPS endpoint and management identity, then
-registers and reads back the selected reference values through KBS.
+For the bundled deployment, [the deployment guide][deployment-runbook] creates
+a P-256 management identity. KBS verifies the driver's JWTs with its public key
+and the scoped endpoint ACLs in [the example](kbs-config.example.toml).
+[`configure-client.py`](../openshell/libexec/openshell-confidential/configure-client.py)
+saves the driver's connection settings, and
+[`register-references.py`](../openshell/libexec/openshell-confidential/register-references.py)
+registers and reads back the reference values for the selected backend.
 
-For a separately deployed Trustee, configure its management public key and ACLs
-using [the example](kbs-config.example.toml), then connect from the trusted
-driver host with `./cos trustee connect --url ... --ca ... --admin-key ...` as
-described in the [deployment runbook][deployment-runbook]. This does not start
-local AS/KBS containers. The private management key stays on T.
+A separately deployed Trustee needs the same management public key and ACLs.
+Run the two tools against its URL and CA; no local AS/KBS container is needed.
+The private management key stays on T.
 
 The registrar verifies every reference by querying BuiltIn RVPS. It accepts
 public image/platform digests; current initdata authorization comes from

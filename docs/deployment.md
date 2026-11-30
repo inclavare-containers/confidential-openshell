@@ -1,435 +1,657 @@
-# Deploy
+# Deploy Confidential OpenShell
 
-Install the [release](build.md) on the trusted service host. The same CLI,
-Gateway, confidential driver and Trustee serve either ACK Peer Pods or native
-Kata TDX VMs. Select one backend for the deployment.
+This guide takes you from built release artifacts to a running confidential
+sandbox. Every step uses the upstream tool for that component: release
+binaries, `systemctl`, `helm`, `kubectl`, the Alibaba Cloud console or `aliyun`
+CLI, and the OpenShell CLI. The repository provides only the configuration
+files those tools consume.
 
-- **ACK Peer Pods**. Follow steps 1–10 below. The worker and the remote PodVMs
-  use the cloud resources provisioned in steps 3–5 and 8.
-- **Native Kata**. Use the
-  [bare-metal deployment guide](../deployment/baremetal/README.md) on your
-  existing Kubernetes cluster. It identifies the shared Trustee, registry and
-  Gateway steps. Keep the trusted services off the untrusted worker.
+One deployment uses one Kubernetes backend:
 
-Each `./cos` command runs one step and prints its purpose, progress,
-`OK`/`FAILED`, elapsed time, log path and next command. A failure stops the
-step. Use `./cos --help` to list commands and `./cos status` to inspect saved
-resources and previous command results.
+| Backend | Where the TDX guests run | Workspace disk |
+| --- | --- | --- |
+| **ACK Peer Pods** | CAA creates one ECS TDX instance per role | ESSD created by the CSI driver |
+| **Native Kata** | The worker's Go Kata shim starts local QEMU TDX VMs | Block PVC from your storage |
 
-## 1. Build and install the release
+Both backends use the same guest image, confidential driver, Gateway and
+Trustee. Read [architecture](architecture.md) for the trust model.
 
-Complete [the build guide](build.md#build-and-transfer). Keep the Git checkout
-for future builds; use the installed source for deployment.
+## Roles and order
 
-## 2. Configure the trusted service host
+| Machine | Trust | Holds |
+| --- | --- | --- |
+| Build machine | Trusted | Source checkout and toolchains. Only publishers need it. |
+| Trusted host **T** | Trusted | CLI, Gateway, confidential driver, Trustee, operator keys |
+| Kubernetes cluster and workers | Untrusted | Kata runtime, CAA or the Go shim, CSI, storage |
 
-On either backend, reserve about 150 GiB of free space on the filesystem
-holding genpolicy's temporary directory. This sizing was verified with the
-pinned Community image.
+The build machine and T can be the same machine. Work through the sections in
+order:
 
-```bash
-./cos host cloud-tools
-```
+1. [Build the release](#1-build-the-release) (skip when you received release
+   artifacts).
+2. [Prepare T](#2-prepare-the-trusted-host).
+3. Prepare the cluster for **one** backend:
+   [ACK Peer Pods](#3a-ack-peer-pods) or [native Kata](#3b-native-kata).
+4. [Connect T to the cluster](#4-connect-the-trusted-host) and start the
+   services.
+5. [Run a sandbox](#5-run-a-sandbox).
 
-Installs the pinned Alibaba Cloud CLI. Then configure the deployment:
+### Network
 
-```bash
-./cos deploy configure
-```
+| From | To | Port | Purpose |
+| --- | --- | --- | --- |
+| Guests | T | TCP 8443 | KBS (attestation and key release) |
+| Supervisor guests | T | TCP 9443 | Gateway |
+| Operators | T | TCP 9443 | Gateway (CLI) |
+| T | Kubernetes API | TCP 6443 | Driver and Gateway |
+| Native workload guests | Pull proxy on T | TCP 3128 | Image pulls ([below](#public-images-through-a-pull-proxy)) |
+| Workers, T | Public registries | TCP 443 | Image metadata and `genpolicy` layer reads |
 
-Asks for the trusted host's **IPv4 reachable from the cloud**, checks the
-Alibaba CLI identity and saves the configuration. If credentials are needed, it
-opens the normal CLI credential setup. Existing valid profiles are reused. The
-region comes from your guest selection. The operator needs administration of
-ACK, ECS, VPC, RAM and OSS, including ECS Cloud Assistant commands on workers.
-Credentials remain on the trusted host. Use `--profile` followed by a CLI
-profile name when needed.
-
-Later steps automatically load the service address, profile, handoff and
-administrator kubeconfig, including in a new shell. State and private logs stay
-under `/var/lib/openshell-confidential/operator/cluster-config`.
-
-The service address needs inbound TLS on TCP **5000** (registry), **8443** (KBS)
-and **9443** (Gateway). Configure ingress/firewall in the trusted host's own
-network; keep TLS termination and keys on this host. Outbound NAT alone does not
-provide inbound access. Cloud network preparation prints the egress IPs to
-permit. Gateway clients also need access to 9443.
-
-## 3. Create a new ACK cluster
-
-Use this path for a new deployment. No existing VPC, vSwitch, security group or
-OSS bucket is required.
+Guests reach T by IPv4 address. Use the same address in every step below:
 
 ```bash
-./cos cluster create
+export HOST_IP=192.0.2.10          # T's IPv4 address reachable from guests
 ```
 
-Creates a **paid ACK Pro cluster and pay-as-you-go worker**. It checks ECS
-inventory for the configured instance types, creates a dedicated VPC and
-worker/Pod vSwitches, and configures public API access, Terway NetworkPolicy,
-RRSA, storage add-ons, worker egress and Ubuntu 24.04/containerd. The default is
-one worker. If the API server has an access control list, allow the trusted
-host's outbound IP address so its Kubernetes client can reach the API.
+The confidential driver automatically gives each workload guest egress to
+exactly the KBS address and the registry or pull proxy its images need. You do
+not write NetworkPolicies.
 
-Success prints cluster/VPC/vSwitch/security-group IDs and the current node
-state. These IDs are saved automatically; rerunning resumes the same deployment.
+## 1. Build the release
 
-The default VPC CIDR is `10.64.0.0/16`. Pass a different private CIDR with
-`--vpc-cidr` if planned network connections would overlap. Optional `--zone`
-selects a zone; `--name` chooses a resource-name prefix. The example uses
-Beijing Zone I and `ecs.g9i.xlarge`. Select another TDX-capable zone and family
-as needed. Ordinary ECS availability in other zones does not imply TDX support.
-`--private-api` requires routed private access from this host to ACK.
+Publishers build five artifacts. Everything else in this guide is an upstream
+release.
 
-Continue with [step 4](#4-prepare-cloud-resources).
+| Artifact | Built from | Used by |
+| --- | --- | --- |
+| Confidential driver | This repository (Cargo) | T, both backends |
+| Guest image and boot references | CAA PodVM recipe at v0.24.0 plus [the guest overlay](../deployment/guest/) | Both backends |
+| CAA image | CAA v0.24.0 plus [its patches](../patches/README.md) | ACK only |
+| PeerPod controller image | CAA v0.24.0 plus its two patches | ACK only |
+| CSI driver image and chart | caa-csi-block-driver `d353400e` plus its patches | ACK only |
 
-## Use an existing ACK cluster instead
-
-Skip step 3. This command lists existing clusters and asks which to use:
+Set `REPO` to this repository's checkout, `SRC` to a directory for the
+upstream sources and `RELEASE` to the output directory. The bases and the
+expected patched trees are in
+[sources.lock.json](../deployment/build/sources.lock.json). Each queue applies
+in `series` order with `git am`:
 
 ```bash
-./cos cluster attach
+git -C $SRC/cloud-api-adaptor checkout v0.24.0
+for p in $(cat patches/cloud-api-adaptor/series); do
+  git -C $SRC/cloud-api-adaptor am "$PWD/patches/cloud-api-adaptor/$p"
+done
+# Repeat for patches/caa-csi-block-driver on d353400e, and apply
+# patches/peerpod-ctrl/series to a second v0.24.0 checkout for the controller.
 ```
 
-Obtains an administrator kubeconfig and checks region, API access, RRSA and
-Terway NetworkPolicy. It retains the existing cluster, VPC, node pools and
-worker OS. Select the workers to configure in the later `workers select` step.
-
-The [verified ACK configuration](../deployment/ack/ack.example.json) specifies
-the Kubernetes/containerd pair for Ubuntu 24.04 workers and OCI 1.3.0.
-Set `OPENSHELL_KATA_OCI_VERSION` in the driver environment to match another
-runtime. Worker configuration reads containerd's effective CRI configuration;
-schema 3 input and migrated schema 4 are both compatible.
-
-Workers need ECS Cloud Assistant. Deployment creates the peer-pod StorageClass
-`alicloud-disk-essd-peerpod`; no host `alicloud-disk-essd` StorageClass is
-required. Public API access must already be enabled unless you pass
-`--private-api` and have private routing. `--cluster-id` can provide an ID
-directly.
-
-Continue with step 4. The common steps add deployment-specific PodVM resources,
-identities and workloads while retaining the existing cluster network.
-
-## 4. Prepare cloud resources
-
-### PodVM network
+### Driver
 
 ```bash
-./cos cloud network
+git submodule update --init repos/openshell
+cargo build --release --locked -p openshell-driver-confidential-kubernetes
+cp target/release/openshell-driver-confidential-kubernetes $RELEASE/
 ```
-
-Creates a dedicated PodVM vSwitch/security group in ACK's VPC/worker zone,
-permits worker–PodVM tunnel traffic and inherits worker NAT/SNAT for guest
-egress. Success prints the vSwitch, security group and public egress IPs. Permit
-these cloud clients on the trusted host's ports from step 2. An existing cluster
-with routed egress can retain its route instead of SNAT.
 
 ### Guest image
 
+Build on an Ubuntu host with Docker Buildx, `yq` v4 and `make`, in the patched
+CAA checkout. Order matters: `podvm-binaries` clears the binaries tree, so the
+overlay goes in afterwards.
+
 ```bash
-./cos cloud image
+cd $SRC/cloud-api-adaptor/src/cloud-api-adaptor/podvm
+make TEE_PLATFORM=tdx VERIFY_PROVENANCE=yes podvm-binaries
 ```
 
-For a built guest, creates a private OSS import bucket, ensures ECS's standard
-import role, uploads the QCOW2 and waits for the image to become Available. A
-selected existing ImageID is checked directly, skipping bucket/import work.
-Success prints the ImageID and saves its binding to the release references. Both
-paths require Linux/x86_64, UEFI and NVMe support. The step also runs an ECS TDX
-launch **DryRun** with the selected image, instance type and PodVM network. It
-creates no VM and reports cloud-side launch errors before component
-installation.
+Build the CDH ttRPC client used by the native workspace. It is not part of the
+guest-components release binaries; build it from guest-components v0.23.1 with
+the builder image in [the guest lock](../deployment/artifacts.lock.json):
+
+```bash
+builder=$(jq -r '.guest_components.binaries["ttrpc-cdh-tool"].builder' $REPO/deployment/artifacts.lock.json)
+docker run --rm -v $SRC/guest-components:/gc -w /gc -e SOURCE_DATE_EPOCH=0 \
+  -e CARGO_PROFILE_RELEASE_STRIP=symbols $builder \
+  cargo build --release --locked --no-default-features --features bin,ttrpc \
+  -p confidential-data-hub --bin ttrpc-cdh-tool
+```
+
+Add the overlay and the client, then build the image:
+
+```bash
+cp -a $REPO/deployment/guest/files/. resources/binaries-tree/
+install -m 0644 $REPO/deployment/guest/mkosi.conf \
+  mkosi.images/system/mkosi.conf.d/zz-openshell.conf
+install -m 0755 $SRC/guest-components/target/release/ttrpc-cdh-tool \
+  resources/binaries-tree/usr/local/bin/
+make image
+```
+
+Verify the image and derive the boot references for both backends.
+`/opt/openshell-guest` is the directory the native workers will install the
+guest into:
+
+```bash
+sudo python3 $REPO/deployment/guest/verify-image.py build/system.raw \
+  resources/binaries-tree $RELEASE/inspection $RELEASE/proof
+python3 $REPO/deployment/baremetal/prepare-guest.py build/system.raw $RELEASE/kata \
+  --install-dir /opt/openshell-guest > $RELEASE/guest.toml
+python3 $REPO/deployment/baremetal/guest-references.py $RELEASE/proof/references.json \
+  $RELEASE/guest.toml > $RELEASE/kata-guest.references.json
+install -m 0644 build/podvm-ubuntu-amd64.qcow2 $RELEASE/guest.qcow2
+install -m 0644 $RELEASE/proof/references.json $RELEASE/references.json
+```
+
+`verify-image.py` checks the dm-verity root, the UKI and its systemd
+measurements and the final root file system. `references.json` holds the ECS
+boot references; `kata-guest.references.json` and `kata/` (raw disk and UKI)
+serve native Kata.
+
+### ACK images and chart
+
+Push the three images to a registry the cluster can pull from, and record
+their digests:
+
+```bash
+make -C $SRC/cloud-api-adaptor/src/cloud-api-adaptor image RELEASE_BUILD=true \
+  registry=$REGISTRY RELEASE_TAGS=$TAG ARCHES=linux/amd64
+make -C $SRC/peerpod-ctrl/src/peerpod-ctrl docker-build docker-push \
+  BUILTIN_CLOUD_PROVIDERS=alibabacloud IMG=$REGISTRY/peerpod-ctrl:$TAG
+docker buildx build --platform linux/amd64 --push \
+  -t $REGISTRY/caa-csi-block-driver:$TAG $SRC/caa-csi-block-driver
+helm package $SRC/caa-csi-block-driver/charts/caa-csi-block-driver -d $RELEASE
+crane digest $REGISTRY/cloud-api-adaptor:$TAG-amd64   # and the other two
+```
+
+Finally record checksums for everything in `$RELEASE`:
+
+```bash
+(cd $RELEASE && sha256sum guest.qcow2 references.json kata/system.raw kata/system.efi \
+  guest.toml kata-guest.references.json openshell-driver-confidential-kubernetes \
+  > SHA256SUMS)
+```
+
+## 2. Prepare the trusted host
+
+Run these steps as root on T from a checkout of this repository at the release
+tag. `$RELEASE` is the directory holding the built artifacts; check it against
+the publisher's `SHA256SUMS`:
+
+```bash
+cd confidential-openshell
+export RELEASE=/path/to/release
+(cd $RELEASE && sha256sum -c SHA256SUMS)
+```
+
+T needs systemd, Docker, Python 3.11 or later, `openssl`, `curl`, `jq`,
+`zstd`, `kubectl` and `helm`. Reserve about 150 GiB of free space for the
+`genpolicy` temporary directory; this was measured with the pinned Community
+image.
+
+### Install OpenShell, the driver and policy tools
+
+Install the official OpenShell v0.1.9 CLI and Gateway. Check each archive
+against the SHA-256 in [the runtime lock](../deployment/runtime/artifacts.lock.json):
+
+```bash
+lock=deployment/runtime/artifacts.lock.json
+for name in gateway cli kata_tools; do
+  url=$(jq -r ".downloads.$name.url" $lock)
+  curl -fLo "/tmp/$name" "$url"
+  echo "$(jq -r ".downloads.$name.sha256" $lock)  /tmp/$name" | sha256sum -c -
+done
+tar -xzf /tmp/gateway -C /usr/local/bin openshell-gateway
+tar -xzf /tmp/cli -C /usr/local/bin openshell
+```
+
+Install the driver, its helpers and their policy resources, and the official
+Kata `genpolicy` tools:
+
+```bash
+install -m 0755 "$RELEASE/openshell-driver-confidential-kubernetes" /usr/local/bin/
+cp -r deployment/openshell/libexec/openshell-confidential /usr/libexec/
+cp -r deployment/openshell/share/openshell-confidential /usr/share/
+install -d /opt/openshell/kata-policy
+zstd -dc /tmp/kata_tools | tar -xf - -C /opt/openshell/kata-policy --strip-components=4 \
+  ./opt/kata/bin/genpolicy
+zstd -dc /tmp/kata_tools | tar -xf - -C /opt/openshell/kata-policy --strip-components=6 \
+  ./opt/kata/share/defaults/kata-containers/rules.rego \
+  ./opt/kata/share/defaults/kata-containers/genpolicy-settings.json
+```
+
+Create the service account and directories:
+
+```bash
+useradd --system --home-dir /var/lib/openshell-confidential \
+  --shell /usr/sbin/nologin openshell-gateway
+install -d -m 0750 -g openshell-gateway /etc/openshell-confidential
+install -d -m 0750 -g openshell-gateway /var/lib/openshell-confidential
+install -d -m 0700 -o openshell-gateway -g openshell-gateway \
+  /var/lib/openshell-confidential/data /var/lib/openshell-confidential/driver
+```
+
+### Run Trustee
+
+Skip this section if you use an existing Trustee that this deployment may own
+the resource policy of. In that case, set `KBS_URL` and `KBS_CA` to its HTTPS
+endpoint and CA, and provide its admin key as
+`/etc/openshell-confidential/trustee-admin.key`.
+
+Create a CA, a KBS server certificate for `$HOST_IP` and the attestation
+token signer:
+
+```bash
+install -d -m 0750 -g openshell-gateway /etc/trustee /etc/trustee/tls
+cd /etc/trustee/tls
+c=$OLDPWD/deployment/trustee/certificates
+openssl req -x509 -new -nodes -newkey rsa:3072 -sha256 -days 3650 \
+  -keyout ca.key -config $c/ca.cnf -out ca.pem
+openssl req -new -nodes -newkey rsa:3072 -keyout server.key \
+  -subj /CN=confidential-openshell-trustee -out server.csr
+sed "s/TRUSTED_SERVICE_IP/$HOST_IP/g" $c/server.example.ext > server.ext
+openssl x509 -req -sha256 -days 825 -in server.csr -CA ca.pem -CAkey ca.key \
+  -CAcreateserial -extfile server.ext -out server.pem
+openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+  -keyout as-token.key -subj /CN=confidential-openshell-attestation-signer \
+  -out as-token.csr
+openssl x509 -req -sha256 -days 825 -in as-token.csr -CA ca.pem -CAkey ca.key \
+  -CAcreateserial -extfile $c/as-token.ext -out as-token.pem
+cat server.pem ca.pem > server-chain.pem
+cat as-token.pem ca.pem > as-token-chain.pem
+openssl x509 -in as-token.pem -pubkey -noout > as-token-public.pem
+chmod 0600 *.key && cd $OLDPWD
+```
+
+Create the administrator key the driver uses for the Trustee admin API, then
+install the configuration, storage and the two units that run the official AS
+and KBS images:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -out /etc/openshell-confidential/trustee-admin.key
+chgrp openshell-gateway /etc/openshell-confidential/trustee-admin.key
+chmod 0640 /etc/openshell-confidential/trustee-admin.key
+openssl pkey -in /etc/openshell-confidential/trustee-admin.key -pubout \
+  -out /etc/trustee/admin-public.pem
+install -m 0600 deployment/trustee/kbs-config.example.toml /etc/trustee/kbs-config.toml
+install -m 0600 deployment/trustee/as-config.json /etc/trustee/as-config.json
+install -d -m 0700 /opt/trustee/attestation-service/storage/attestation_service_policy \
+  /opt/trustee/kbs/storage/kbs
+printf 'package policy\ndefault allow = false\n' \
+  > /opt/trustee/kbs/storage/kbs/resource-policy.rego
+printf 'TRUSTEE_AS_IMAGE=%s\nTRUSTEE_KBS_IMAGE=%s\n' \
+  "$(jq -r .images.trustee_as $lock)" "$(jq -r .images.trustee_kbs $lock)" \
+  > /etc/trustee/images.env
+install -m 0644 deployment/trustee/units/as.service deployment/trustee/units/kbs.service \
+  /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now as.service kbs.service
+```
+
+KBS refuses anonymous requests:
+
+```bash
+export KBS_URL=https://$HOST_IP:8443 KBS_CA=/etc/trustee/tls/ca.pem
+curl --cacert $KBS_CA -s -o /dev/null -w '%{http_code}\n' \
+  $KBS_URL/kbs/v0/resource/default/bootstrap/anonymous-check   # 401
+```
+
+Save the driver's Trustee client settings:
+
+```bash
+python3 /usr/libexec/openshell-confidential/configure-client.py \
+  --url $KBS_URL --ca $KBS_CA --admin-key /etc/openshell-confidential/trustee-admin.key
+```
+
+### Write the base initdata
+
+The base initdata tells guests where KBS is. It is measured into every guest,
+so generate it once per deployment:
+
+```bash
+python3 deployment/guest/render-guest-initdata.py --kbs-url $KBS_URL --kbs-ca $KBS_CA \
+  > /etc/openshell-confidential/guest-initdata-base.toml
+```
+
+For native Kata with public images, add `--image-pull-proxy
+http://$HOST_IP:3128` (see [pull proxy](#public-images-through-a-pull-proxy)).
+The ACK backend may use the same option when its PodVMs have no direct
+internet egress.
+
+### Create the Gateway identity
+
+```bash
+openshell-gateway generate-certs --output-dir /var/lib/openshell-confidential/tls \
+  --server-san $HOST_IP
+chgrp -R openshell-gateway /var/lib/openshell-confidential/tls
+cd /var/lib/openshell-confidential/tls
+chmod 0750 . server jwt && chmod 0700 client
+chmod 0640 server/tls.key jwt/signing.pem && cd $OLDPWD
+install -m 0640 -g openshell-gateway deployment/openshell/gateway.toml \
+  /etc/openshell-confidential/gateway.toml
+```
+
+The operator client key under `tls/client/` never leaves T.
+
+## 3a. ACK Peer Pods
+
+Use an ACK Pro cluster with containerd, the Terway network plugin with
+NetworkPolicy enabled, and RRSA enabled. Create it in the console or reuse an
+existing one. The verified versions are in the
+[example configuration](../deployment/ack/ack.example.json).
+
+### Cluster network and kubeconfig
+
+In the same VPC, choose a vSwitch and security group for PodVMs in a zone that
+offers TDX instances (`ecs.g9i` in Beijing Zone I was verified). Allow the
+workers and PodVMs to reach each other, and PodVMs to reach T on 8443 and
+9443. Then fetch an administrator kubeconfig that T can use:
+
+```bash
+aliyun cs DescribeClusterUserKubeconfig --ClusterId $CLUSTER_ID \
+  --PrivateIpAddress true | jq -r .config > /root/cluster-admin.kubeconfig
+export KUBECONFIG=/root/cluster-admin.kubeconfig
+```
+
+### PodVM image
+
+Reuse an approved image in the region, or import the release QCOW2. Upload it
+to a private OSS bucket in the same region, then import it with UEFI boot:
+
+```bash
+aliyun oss cp "$RELEASE/guest.qcow2" oss://$BUCKET/guest.qcow2
+aliyun ecs ImportImage --RegionId $REGION --Architecture x86_64 --OSType linux \
+  --Platform Ubuntu --BootMode UEFI --Features.NvmeSupport supported \
+  --DiskDeviceMapping.1.OSSBucket $BUCKET --DiskDeviceMapping.1.OSSObject guest.qcow2 \
+  --DiskDeviceMapping.1.Format QCOW2 --DiskDeviceMapping.1.DiskImageSize 20 \
+  --ImageName confidential-openshell-podvm
+```
+
+Import needs the `AliyunECSImageImportDefaultRole`
+([ImportImage](https://help.aliyun.com/en/ecs/developer-reference/api-ecs-2014-05-26-importimage)).
+When the image is `Available`, check that the zone accepts a TDX launch:
+
+```bash
+aliyun ecs RunInstances --DryRun true --RegionId $REGION --ZoneId $ZONE \
+  --InstanceType ecs.g9i.xlarge --ImageId $IMAGE_ID --VSwitchId $PODVM_VSWITCH \
+  --SecurityGroupId $PODVM_SG --SecurityOptions.ConfidentialComputingMode TDX
+```
+
+A `DryRunOperation` response means the parameters are accepted.
 
 ### Runtime identities
 
-```bash
-./cos cloud identities
-```
-
-Creates separate scoped CAA/controller and CSI RAM roles using RRSA, prints
-their ARNs and saves them for Helm values. Kubernetes receives no operator
-access keys. Generated names and IDs are passed between steps automatically.
-
-## 5. Select deployment workers
+CAA and the PeerPod controller share one RAM role; the CSI driver has its own.
+Fill in the four [templates](../deployment/ack/ram/) with the region, account
+ID, cluster ID, OIDC issuer and provider ARN and PodVM vSwitch, then create and
+attach them in the RAM console or with:
 
 ```bash
-./cos workers select
+aliyun ram CreateRole --RoleName $CAA_ROLE --AssumeRolePolicyDocument "$(cat caa-trust.json)"
+aliyun ram CreatePolicy --PolicyName $CAA_ROLE --PolicyDocument "$(cat caa-permissions.json)"
+aliyun ram AttachPolicyToRole --PolicyType Custom --PolicyName $CAA_ROLE --RoleName $CAA_ROLE
+# Repeat with csi-trust.json and csi-permissions.json for $CSI_ROLE.
 ```
 
-Selects the new cluster's workers automatically. A single eligible worker is
-also selected automatically. With multiple workers in an existing cluster, lists
-their names and asks which numbered entries to use. It adds the upstream
-`node.kubernetes.io/worker` label and saves the selection for configuration
-steps. Kata and CAA run on nodes matching that upstream label; changing the
-saved selection does not remove existing worker labels. Later operations use ECS
-Cloud Assistant; no node-name placeholders, public worker IPs or SSH aliases are
-required.
+### Worker settings
 
-## 6. Install and start Trustee
-
-### Certificates
+Label each worker that may host Peer Pods, and raise the kubelet runtime
+request timeout so a PodVM can finish booting:
 
 ```bash
-./cos trustee certificates
+kubectl label node $NODE node.kubernetes.io/worker= --overwrite
 ```
 
-Creates the Trustee CA, HTTPS certificate with the saved service address, and AS
-signer. Success verifies the certificates and address. An existing complete
-certificate set is verified and retained. An incomplete set
-stops with an explanation; its CA is never regenerated automatically.
-
-### Containers and configuration
+In the ACK node pool, add the kubelet argument
+`--runtime-request-timeout=600s`, then confirm it on each node:
 
 ```bash
-./cos trustee install
+kubectl get --raw /api/v1/nodes/$NODE/proxy/configz | jq .kubeletconfig.runtimeRequestTimeout
 ```
 
-Pulls the official pinned AS/KBS container images and installs configuration and
-systemd units. Docker runs the containers; systemd manages their lifecycle.
-Empty bindings deny resource release. Existing authorization state is not reset.
+### cert-manager and PeerPods
 
-### Start and check
+The PeerPods webhook needs cert-manager:
 
 ```bash
-./cos trustee start
+helm upgrade --install cert-manager \
+  https://charts.jetstack.io/charts/cert-manager-v1.20.3.tgz \
+  -n cert-manager --create-namespace \
+  -f deployment/peerpods/cert-manager-values.json --wait
 ```
 
-Starts AS/KBS, verifies management authentication, then registers and reads back
-the selected guest and backend-specific platform references through KBS.
-Requires active services and anonymous HTTPS resource access to return 401 or
-403. This proves readiness and denial; real TDX appraisal is checked in step 10.
-
-### Existing or separately deployed Trustee
-
-Skip the three local Trustee commands above. On the Trustee server, configure an
-admin public key and the endpoint ACLs shown in
-[the KBS configuration](../deployment/trustee/kbs-config.example.toml). Use a
-dedicated KBS resource policy and named AS `openshell-tdx_cpu` policy for this
-deployment. The driver manages these policies as a whole, so it must be their
-only writer. Configure the KBS `openshell-tdx` selector as shown in the example;
-AS adds `_cpu` to the selected policy-set name for CPU evidence. Existing
-deployments must install this selector before using the new guest initdata.
-
-On the driver host, connect with your endpoint, public TLS CA and private
-management key:
+Copy [the PeerPods values](../deployment/peerpods/peerpods-values.example.yaml)
+and replace its placeholders: the CAA and controller image repositories and
+digests from `$RELEASE`, the RAM role, OIDC provider, ImageID, region,
+vSwitch, security group and cluster ID. Set `INITDATA` to the base initdata:
 
 ```bash
-./cos trustee connect --url https://trustee.example.com:8443 \
-  --ca /path/to/trustee-ca.pem --admin-key /path/to/driver-admin.key
-HANDOFF=/var/lib/openshell-confidential/operator/handoff
-release_refs=$(jq -er .references "$HANDOFF/selection.json")
-python3 deployment/trustee/register-references.py \
-  --references "$HANDOFF/outputs/$release_refs" \
-  --references deployment/trustee/ecs-tdx-platform.references.json
+gzip -nc /etc/openshell-confidential/guest-initdata-base.toml | base64 -w0
 ```
 
-For local Kata, use the generated `$KATA_GUEST_REFERENCES` and
-`deployment/baremetal/kata-tdx-platform.references.json` as the two
-`--references` arguments above. Select `kata-qemu-tdx` in the driver
-environment so its policy renderer publishes the matching profile.
-
-The connection command verifies authentication and saves the client settings.
-No Trustee storage mount or local service is required. AS remains behind KBS;
-its internal management port need not be exposed to the driver or cloud guests.
-
-Provide the registry's certificate and key separately when it does not use the
-PoC Trustee certificate. These optional settings are saved with the deployment:
+Install the upstream chart, which also deploys Kata and the webhook:
 
 ```bash
-./cos deploy configure --registry-ca /path/to/registry-ca.pem \
-  --registry-cert /path/to/registry-chain.pem \
-  --registry-key /path/to/registry.key
+helm upgrade --install peerpods \
+  oci://ghcr.io/confidential-containers/cloud-api-adaptor/charts/peerpods \
+  --version 0.6.0 -n confidential-containers-system --create-namespace \
+  -f peerpods-values.yaml
+kubectl -n confidential-containers-system patch deploy peerpodctrl-controller-manager \
+  --type strategic --patch-file deployment/peerpods/peerpod-controller-rrsa.patch.yaml
+kubectl label runtimeclass kata-remote openshell.ai/sandbox-attachable=true --overwrite
 ```
 
-KBS and registry may have different CAs. The default PoC can continue sharing
-certificate material. For an existing public registry with a system-trusted
-certificate, use `--registry-addr REGISTRY --registry-ca ''` and skip
-`registry start`. Authenticate the publishing client as required by that
-registry; guests can pull from public repositories anonymously. Runtime images
-may come from different registries. Extra registry roots are optional and
-preserve any roots already configured in the base CDH initdata.
+The patch mounts the RRSA token in the controller, which the 0.6.0 chart does
+not template.
 
-## 7. Prepare bootstrap and publish images
+### Workspace CSI driver
 
-### Base initdata
+Copy [the CSI values](../deployment/peerpods/csi-values.example.yaml), fill in
+the region, zone (the PodVM zone), cluster ID, CSI role and the CSI image
+digest, then install the chart built from the patched source:
 
 ```bash
-./cos deploy initdata
+kubectl create namespace caa-csi-block
+helm upgrade --install caa-csi-block "$RELEASE/caa-csi-block-driver.tgz" \
+  -n confidential-containers-system -f csi-values.yaml --wait
+kubectl -n caa-csi-block rollout status ds/caa-csi-block
 ```
 
-Writes public deny-only base initdata using the saved KBS endpoint and
-independently configured KBS/registry CAs. The driver later creates the actual
-per-role, per-attempt bindings.
+The StorageClass uses `cloud_essd` at `PL0` and does not allow expansion.
 
-### Registry and images
+Continue with [connecting T](#4-connect-the-trusted-host) using:
+
+| `driver.env` key | ACK value |
+| --- | --- |
+| `OPENSHELL_CONFIDENTIAL_BACKEND` | `peerpods` |
+| `OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS` | `kata-remote` |
+| `OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS` | the CSI StorageClass name |
+| `OPENSHELL_KATA_OCI_VERSION` | `1.3.0` (containerd 2.x) |
+
+## 3b. Native Kata
+
+Use a Kubernetes cluster whose CNI enforces NetworkPolicy, and one or more
+TDX-capable bare-metal workers.
+
+### TDX workers
+
+Prepare each worker with the
+[CoCo TDX host guide](https://confidentialcontainers.org/docs/getting-started/prerequisites/hardware/tdx/):
+TDX-enabled firmware, host kernel and KVM, and the quote generation service.
+Check it with `systemctl status qgsd`.
+
+### Guest artifacts
+
+The release already contains the native boot disk and UKI under `kata/`, and
+the matching `guest.toml`, prepared for the install directory
+`/opt/openshell-guest`. Copy them to that path on every TDX worker:
 
 ```bash
-./cos registry start
+rsync -a $RELEASE/kata/ $WORKER:/opt/openshell-guest/
 ```
 
-Starts the TLS registry and checks HTTPS. Durable registry storage is under
-`/var/lib/openshell-confidential/registry`.
+### Kata runtime
+
+Install the upstream kata-deploy chart with the guest drop-in:
 
 ```bash
-./cos registry publish
+helm upgrade --install coco \
+  oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy --version 4.4.0 \
+  -n coco-system --create-namespace -f deployment/baremetal/kata-values.yaml \
+  --set-file shims.qemu-tdx.dropIn=$RELEASE/guest.toml
+kubectl -n coco-system rollout status daemonset/kata-deploy
+kubectl label runtimeclass kata-qemu-tdx openshell.ai/sandbox-attachable=true --overwrite
 ```
 
-Publishes built images, mirrors all pinned upstream dependencies and the
-unchanged Community harness image, and mirrors the official kata-deploy image.
-The command records the destination digests for worker and gateway
-configuration.
+Set the chart's `k8sDistribution` for distributions that manage their own
+containerd template.
 
-### Worker trust
+### Workspace storage
+
+The driver needs a StorageClass with `volumeBindingMode: Immediate` that
+provides raw `Block` volumes. With no storage provider, use one blank disk per
+workspace through a static local PV: fill in
+[the example](../deployment/baremetal/local-block-storage.example.yaml) with
+the disk's `/dev/disk/by-id` path, size and worker name, then:
 
 ```bash
-./cos workers registry
+kubectl apply -f local-block-storage.yaml
 ```
 
-Installs the public CA and `hosts.toml` on selected workers through ECS Cloud
-Assistant, then performs a real CRI pull on every worker. Retains TLS
-verification and containerd's registry search paths. Also verifies worker-to-KBS
-HTTPS access and anonymous denial. Repeat after selecting additional workers.
+A local PV keeps data on that worker only.
 
-## 8. Install cluster components
+### Public images through a pull proxy
 
-### Dependencies
+Native Kata guests pull images on the Pod network before any DNS is
+available, and a NetworkPolicy can only allow IP addresses. Run a CONNECT
+proxy on T and point the base initdata at it, as shown in
+[base initdata](#write-the-base-initdata):
 
 ```bash
-./cos cluster dependencies
+# Install the squid package from your distribution, then:
+install -m 0644 deployment/guest/squid-image-pull.example.conf /etc/squid/squid.conf
+squid -k parse && systemctl restart squid
 ```
 
-Generates pinned manifests, installs Agent Sandbox and cert-manager and waits
-for readiness. Prints Pods/events and exits if the Agent Sandbox controller
-fails.
+The example allows only `ghcr.io` and `pkg-containers.githubusercontent.com`,
+which serve the default images. Add the registry and download hosts of any
+other image you use. The allow list is shared by all sandboxes. TLS to the
+registry stays end to end, and image digests are pinned in the measured
+policy.
 
-### Configuration
+Continue with [connecting T](#4-connect-the-trusted-host) using:
+
+| `driver.env` key | Native value |
+| --- | --- |
+| `OPENSHELL_CONFIDENTIAL_BACKEND` | `native-kata` |
+| `OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS` | `kata-qemu-tdx` |
+| `OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS` | your Immediate Block StorageClass |
+| `OPENSHELL_KATA_OCI_VERSION` | the cluster's OCI version (`1.2.1` on K3s 1.35) |
+
+## 4. Connect the trusted host
+
+### Cluster components and Gateway access
+
+Install Agent Sandbox, pinned to the upstream controller digest:
 
 ```bash
-./cos cluster values
+kubectl apply --server-side -k deployment/agent-sandbox
+kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller
 ```
 
-Generates private PeerPods/CSI values from saved IDs, identities, digests and
-initdata, then prints their paths. Existing values are retained; `--replace`
-intentionally regenerates them after reviewing changed inputs.
-
-### Kata and PeerPods
+Grant the Gateway its restricted service account. Replace the RuntimeClass
+name in [the RBAC file](../deployment/openshell/gateway-rbac.yaml) with yours,
+then create a kubeconfig for it:
 
 ```bash
-./cos cluster peerpods
+kubectl create namespace openshell
+kubectl apply -f gateway-rbac.yaml
+kc=/etc/openshell-confidential/kubeconfig
+kubectl -n openshell get secret openshell-gateway-token -o jsonpath='{.data.ca\.crt}' \
+  | base64 -d > /etc/openshell-confidential/cluster-ca.pem
+kubectl --kubeconfig $kc config set-cluster cluster --embed-certs \
+  --server "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" \
+  --certificate-authority /etc/openshell-confidential/cluster-ca.pem
+kubectl --kubeconfig $kc config set-credentials openshell-gateway --token "$(kubectl \
+  -n openshell get secret openshell-gateway-token -o jsonpath='{.data.token}' | base64 -d)"
+kubectl --kubeconfig $kc config set-context openshell --cluster cluster \
+  --user openshell-gateway --namespace openshell
+kubectl --kubeconfig $kc config use-context openshell
+chgrp openshell-gateway $kc && chmod 0640 $kc
 ```
 
-Installs the verified charts, applies controller RRSA and waits for worker
-DaemonSets and controller/webhook deployments.
+### Register the boot references
+
+Trustee releases keys only to guests whose boot measurements match the
+release. Register the boot references for your backend; the platform
+references for the backend are installed with the driver:
 
 ```bash
-./cos workers configure
+python3 /usr/libexec/openshell-confidential/register-references.py \
+  --backend $BACKEND --references $BOOT_REFERENCES
 ```
 
-Verifies the guest-pull, shared-filesystem, timeout and pause-image settings
-installed by kata-deploy. Sets the kubelet request timeout to the same 600
-seconds: guest image pulls run inside container creation and otherwise inherit
-kubelet's shorter default deadline. Uses
-[ACK's custom kubelet arguments file][acks-custom-kubelet-arguments-file],
-preserves other arguments and backs up changed files. Restarts kubelet when
-needed, waits for the node, reads back the effective kubelet setting and
-verifies a CRI pull. Marks `kata-remote` attachable. Run for newly selected
-workers; kata-deploy maintains the runtime settings across upgrades.
+Use `$RELEASE/references.json` for `peerpods` and
+`$RELEASE/kata-guest.references.json` for `native-kata`.
 
-### Workspace CSI
+### Configure and start the services
+
+Copy [the driver settings](../deployment/openshell/driver.env.example) to
+`/etc/openshell-confidential/driver.env` and fill in the backend values from
+section 3, `HOST_IP`, and the four images. The defaults run the public images
+from the [runtime lock](../deployment/runtime/artifacts.lock.json):
 
 ```bash
-./cos cluster csi
+jq -r '.images | "WORKLOAD_IMAGE=\(.workload)\nSANDBOX_IMAGE=\(.sandbox)\nSUPERVISOR_IMAGE=\(.supervisor)\nPAUSE_IMAGE=\(.pause)"' \
+  deployment/runtime/artifacts.lock.json
 ```
 
-Installs the release chart and checks the combined controller/node DaemonSet.
-CSI keeps its upstream node-local records and recovers completed volumes through
-cloud tags and bootstrap configuration. It does not require a state PVC or a
-host StorageClass. Guest workspaces use the PeerPod class. Stop/Start retains a
-workspace; final deletion removes its owned disk.
-
-## 9. Install and connect to OpenShell
+Then start the driver and Gateway:
 
 ```bash
-./cos gateway install
+chgrp openshell-gateway /etc/openshell-confidential/driver.env
+chmod 0640 /etc/openshell-confidential/driver.env
+install -m 0644 deployment/openshell/openshell-confidential-driver.service \
+  deployment/openshell/openshell-confidential-gateway.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now openshell-confidential-driver openshell-confidential-gateway
+curl -fsS http://127.0.0.1:17671/readyz
 ```
 
-Installs the native Gateway/CLI, driver and Kata policy tools, creates/checks
-TLS/JWT identities, configures the driver and installs restricted Kubernetes
-credentials. Success includes RBAC preflight. Operator client keys remain on T.
+### Log in
+
+Register T's own CLI with the operator identity:
 
 ```bash
-./cos gateway start
+export XDG_CONFIG_HOME=/var/lib/openshell-confidential/cli-config
+export OPENSHELL_LOCAL_TLS_DIR=/var/lib/openshell-confidential/tls
+openshell gateway add --name confidential --local https://$HOST_IP:9443
+openshell whoami
 ```
 
-Requires the driver socket, Gateway readiness endpoint and worker-to-Gateway TCP
-reachability. Anonymous access stays disabled; native TLS/operator identity is
-checked by the following login step.
+## 5. Run a sandbox
 
-```bash
-./cos gateway login
-```
+Follow [run your first agent](first-agent.md). It creates an OpenCode, Codex
+or Claude Code sandbox; attestation and the encrypted workspace are set up
+automatically. With native Kata and the pinned Community image, add
+`--memory 16Gi` to `openshell sandbox create`.
 
-Registers the native operator CLI and checks `whoami`. Continue with
-[coding harnesses](first-agent.md) for providers and native
-`openshell sandbox create/connect/stop/start/delete` commands.
-OpenCode, Codex and Claude Code use the default Community image.
+To check key release yourself, run the
+[live release probe](../tests/acceptance/check-live-release.py) on T. Each
+role reads its own resources, the other role's resources are denied, and a
+stopped sandbox's credentials stop working.
 
-## 10. Verify both confidential roles
+## Limitations
 
-Installation/readiness checks do not prove real attestation or all security
-boundaries. Before accepting a new image or deployment, run the
-[live acceptance procedure](live-acceptance.md), then check:
-
-<table>
-<thead>
-<tr>
-<th>Check</th>
-<th>Required result</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Supervisor/workload attestation</td>
-<td>Signed TDX appraisal matches selected image/platform references and
-current initdata</td>
-</tr>
-<tr>
-<td>KBS release</td>
-<td>Current role/attempt/CR UID succeeds; invalid image, quote, policy or
-binding denies release</td>
-</tr>
-<tr>
-<td>Access/network boundaries</td>
-<td>Anonymous/cross-sandbox access fails; private mounts and network
-denial hold</td>
-</tr>
-<tr>
-<td>Coding agent</td>
-<td>Real model use, PTY reconnect and independently checked task results</td>
-</tr>
-<tr>
-<td>Stop/Start</td>
-<td>Same CR UID, retained volume, LUKS UUID, key and files; new attempts
-revoke old bindings</td>
-</tr>
-<tr>
-<td>Encryption</td>
-<td>Stopped detached workspace disk contains ciphertext</td>
-</tr>
-<tr>
-<td>Delete</td>
-<td>Role VMs and sandbox-owned resources disappear; the storage
-administrator handles released Retain PVs</td>
-</tr>
-</tbody>
-</table>
-
-Keep private evidence outside source/releases. The development policy accepts
-TCB `UpToDate` and `OutOfDate`; record the actual status and choose production
-requirements separately. See [tests](../tests/README.md) and
-[architecture](architecture.md).
-
-For stopped release updates, rollback, backups and deployment retirement, follow
-[operations](operations.md). Preserve the release and resource identity checks.
-
-[acks-custom-kubelet-arguments-file]:
-  https://help.aliyun.com/en/ack/ack-managed-and-ack-dedicated/user-guide/customize-the-kubelet-configurations-of-a-node-pool
+- Guests reach KBS, the Gateway and the pull proxy by IPv4 address.
+- Native Kata guests share the Pod network with their containers. The
+  driver's NetworkPolicy therefore applies to the whole workload guest. The
+  in-guest OpenShell broker constrains agent egress.
+- The pull proxy's allow list is shared by all sandboxes. Its granularity is
+  the destination host, not the repository or digest.
+- The workspace uses an embedded LUKS2 header. CDH does not authenticate the
+  header before opening the disk. See
+  [persistent workspace](architecture.md#persistent-workspace).
+- A local PV recovers only on the same worker. After a worker reboot or Pod
+  replacement, run `openshell sandbox stop NAME` and `openshell sandbox start
+  NAME`.

@@ -36,8 +36,8 @@ VM cannot supply this trust merely because the user owns the account.
 Developers run the native CLI on their trusted machines and reach the Gateway's
 public TLS endpoint in T.
 
-T reaches the selected Kubernetes API. Guests reach Gateway, KBS and the image
-registry over authenticated TLS. The two role guests form **G** and boot the
+T reaches the selected Kubernetes API. Guests reach Gateway and KBS over
+authenticated TLS, and pull images by digest from their registries. The two role guests form **G** and boot the
 same immutable guest release. **U** includes Kubernetes, storage controllers
 and workers. On bare metal it includes the host kernel, QEMU and storage
 device presented to the VM. The host can change inputs or deny service.
@@ -48,26 +48,25 @@ releases credentials. Each deployment selects one backend.
 | --- | --- | --- |
 | Boot and role binding | ECS TDVF and AAEL | Kata TDVF and MRCONFIGID |
 | Network | Separate podns | Shared Pod network |
-| Persistent storage | CSI, APF and CDH | [Transitional sidecar][limits], CDH |
+| Persistent storage | CSI, APF and CDH | Transitional sidecar, CDH |
 
 On ACK, the ECS TDVF profile requires six ordered RTMR0 events, three static
 digests and dynamic ACPI. AA records the exact initdata digest in the
 canonical RTMR3 AAEL event. CAA configures the Pod network namespace (podns)
 inside the remote VM; guest services use the VM network. CSI manages the
-cloud disk, APF checks its measured identity and CDH opens it.
+cloud disk. APF checks it against the measured workspace binding and calls the
+shared guest helper, which opens it through CDH.
 
 On bare metal, the Kata TDVF profile requires 16 RTMR0 events. The policy
 pins static digests and accepts the VMM-provided TD HOB memory layout, ACPI
 and handoff data for the approved TDVF to process. MRCONFIGID binds the exact
-role initdata. Guest components and containers share the Pod network. The
-deployment permits the workload PodVM to reach the trusted registry and KBS
-IPv4 endpoints. The in-guest broker constrains agent egress.
+role initdata. Guest components and containers share the Pod network, and CDH
+pulls images before the workload's DNS relay starts.
 
 The native driver records the PV UID. A sidecar identifies the Block device,
-and a guest service initializes or reopens it and mounts ext4 for seed and
-agent. The local PV example supports recovery on the same worker.
-
-[limits]: ../deployment/baremetal/README.md#limitations
+and the shared guest helper initializes or reopens it through CDH and mounts
+ext4 for seed and agent. The local PV example supports recovery on the same
+worker.
 
 Both policies require approved MRTD and UKI boot measurements, CCEL replay
 against the quoted registers, a non-debug TD and a current authorized digest.
@@ -148,8 +147,9 @@ either guest. Anonymous user access is disabled.</td>
 their dedicated supervisor. The supervisor still verifies the
 workload's TLS server identity and authenticates with the native
 sandbox JWT. A per-sandbox NetworkPolicy scopes supervisor control
-flow to that pair. Native Kata also needs the deployment egress rules
-above. The workload’s in-guest seccomp/network broker mediates
+flow to that pair. A second per-sandbox policy allows the
+[guest egress](#guest-egress) endpoints. The workload’s in-guest
+seccomp/network broker mediates
 outbound connections; namespace and driver fences provide additional
 isolation.</td>
 </tr>
@@ -207,7 +207,42 @@ outside this stage.
 
 Each deployment must check both roles, KBS resource decisions, native TLS/JWT
 and network enforcement, workspace restart and owned-resource cleanup; see the
-[deployment checks](deployment.md#10-verify-both-confidential-roles).
+[deployment checks](deployment.md#5-run-a-sandbox).
+
+## Guest egress
+
+OpenShell's namespace fence denies all workload egress except the control
+connection to its supervisor. For each sandbox, the confidential driver adds
+one NetworkPolicy, owned by the Sandbox CR, that allows the workload guest
+exactly the TCP endpoints its guest components need:
+
+- the KBS address from the measured base initdata;
+- the registry of every image in the sandbox's workload Pod, or the image
+  pull proxy when the base initdata configures one.
+
+Only IPv4 or IPv6 literals become rules; host names are skipped. The driver
+recomputes the rules for every start, so a changed image replaces the old
+endpoints, and it restores the policy if it drifts while the sandbox runs.
+Kubernetes enforces NetworkPolicy on the untrusted worker, so this is defense
+in depth, not part of the attested boundary; the upstream fence evidence covers
+only the namespace fence. On Peer Pods, guest services use the VM network and
+the rule is unused.
+
+Native Kata guests have no DNS when CDH pulls the first image, and a
+NetworkPolicy cannot express host names. Public registries are therefore
+reached through a CONNECT proxy on T with a shared host allow list. TLS to the
+registry stays end to end; the measured Kata policy pins image digests.
+
+## Persistent workspace
+
+The workspace is LUKS2 with an embedded header and ext4, opened inside the
+workload guest with a key released by KBS. The guest initializes only a
+verified zero-filled disk, and only while the measured binding permits
+initialization. It records a one-time initialization permit in the LUKS2
+header and consumes it before creating the filesystem, so a damaged
+filesystem is never reformatted. If initialization stops between these steps,
+provision a new blank disk. CDH does not authenticate the header before opening
+the disk; host tampering can deny service but does not release the key.
 
 [helm-deployment]:
   https://github.com/NVIDIA/OpenShell/blob/v0.1.9/deploy/helm/openshell/README.md

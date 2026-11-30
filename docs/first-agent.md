@@ -7,19 +7,17 @@ happen automatically when OpenShell creates a sandbox.
 
 ## Connect to the deployed Gateway
 
-On trusted host **T**, once per terminal:
+On trusted host **T**, once per terminal, from the repository checkout:
 
 ```bash
 export XDG_CONFIG_HOME=/var/lib/openshell-confidential/cli-config
 export OPENSHELL_LOCAL_TLS_DIR=/var/lib/openshell-confidential/tls
-export OPENSHELL_GATEWAY=confidential-local
-export OPENSHELL_WORKSPACE=default
-harness_dir=/opt/confidential-openshell/deployment/harness
-export OPENSHELL_SANDBOX_POLICY="$harness_dir/community-policy.yaml"
+export OPENSHELL_GATEWAY=confidential
+export OPENSHELL_SANDBOX_POLICY=$PWD/deployment/harness/community-policy.yaml
 export OPENSHELL_PROVISION_TIMEOUT=900
 export OPENSHELL_LIFECYCLE_TIMEOUT=900
 openshell whoami
-CONFIG_DIR=/var/lib/openshell-confidential/operator/harness
+CONFIG_DIR=$XDG_CONFIG_HOME/harness
 ```
 
 The deployment selects the Community image; no image build or `--from` is

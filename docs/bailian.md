@@ -23,8 +23,8 @@ Enter a model ID enabled in your Bailian account. Codex needs a model supporting
 Completions and Claude Code uses Messages.
 
 ```bash
-cd /opt/confidential-openshell
-CONFIG_DIR=/var/lib/openshell-confidential/operator/harness
+cd confidential-openshell   # the repository checkout
+CONFIG_DIR=/var/lib/openshell-confidential/cli-config/harness
 install -d -m 0700 "$CONFIG_DIR"
 BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 read -r -p 'Bailian model ID: ' MODEL

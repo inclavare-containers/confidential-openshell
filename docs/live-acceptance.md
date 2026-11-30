@@ -3,7 +3,7 @@
 Run this on a disposable test sandbox after [deployment](deployment.md). Use the
 native CLI environment from
 [first agent](first-agent.md#connect-to-the-deployed-gateway). Keep the
-installed handoff checksum with the results. Run the commands on T unless a
+release artifact checksums with the results. Run the commands on T unless a
 block explicitly says **inside the sandbox**. These steps use real cloud/model
 resources and the selected image; the offline test suite does not replace them.
 
@@ -17,8 +17,7 @@ Keep its name in `SANDBOX`. The default Kubernetes workspace prefix is
 umask 077
 EVIDENCE=/var/lib/openshell-confidential/acceptance/$(date -u +%Y%m%dT%H%M%SZ)
 install -d -m 0700 "$EVIDENCE"
-cluster_config=/var/lib/openshell-confidential/operator/cluster-config
-export KUBECONFIG="$cluster_config/administrator-kubeconfig"
+export KUBECONFIG=/root/cluster-admin.kubeconfig   # cluster administrator
 CR=default--$SANDBOX
 openshell sandbox get "$SANDBOX" --output json > "$EVIDENCE/native-before.json"
 kubectl -n openshell get sandbox "$CR" -o json > "$EVIDENCE/cr-before.json"
@@ -29,15 +28,6 @@ kubectl -n openshell get pvc "workspace-$CR" -o json \
 PV=$(jq -er '.spec.volumeName' "$EVIDENCE/pvc-before.json")
 kubectl get pv "$PV" -o json > "$EVIDENCE/pv-before.json"
 ```
-
-If historical conditions are desired, enable `./cos trustee reports` on the
-Trustee host and `./cos gateway reports` on T before creating the sandbox. After
-enabling reports on running services, repeat `./cos gateway start` and
-`./cos gateway login` to check readiness after the service restart.
-`SupervisorAttested` and `WorkloadAttested` must refer to this CR UID and the
-two current attempts. Save their parsed message JSON, initdata digests and
-appraisal references. Conditions are a historical display, not proof of current
-release.
 
 Run the real-session probe immediately after creation while the natural sessions
 are unexpired. On a host with co-located driver, AS and KBS:
