@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify upstream UKI/root verity and derive static references without trusting a guest."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -7,8 +8,6 @@ import re
 import stat
 import struct
 import subprocess
-import sys
-import tarfile
 
 SECTION_ORDER = ('.linux', '.osrel', '.cmdline', '.initrd', '.ucode', '.splash',
                  '.dtb', '.uname', '.sbat', '.pcrpkey')
@@ -145,10 +144,18 @@ def run(*args):
 
 
 def main():
-    if len(sys.argv) != 4:
-        raise SystemExit('usage: verify-image.py SYSTEM.raw SCRATCH_DIR EVIDENCE_DIR')
-    raw, scratch, evidence = map(Path, sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', type=Path, help='raw or .qcow2 output from make image')
+    parser.add_argument('binaries_tree', type=Path, help='resources/binaries-tree from the same build')
+    parser.add_argument('scratch', type=Path, help='new directory for image inspection')
+    parser.add_argument('evidence', type=Path, help='output directory for references and verification results')
+    args = parser.parse_args()
+    raw, scratch, evidence = args.image, args.scratch, args.evidence
     scratch.mkdir()
+    evidence.mkdir(parents=True, exist_ok=True)
+    if raw.suffix == '.qcow2':
+        raw = scratch/'system.raw'
+        run('qemu-img', 'convert', '-f', 'qcow2', '-O', 'raw', str(args.image), str(raw))
     source = Path(__file__).resolve().parents[2]
     lock = json.loads((source/'deployment/artifacts.lock.json').read_text())
     table = json.loads(run('sfdisk', '--json', str(raw)))['partitiontable']
@@ -208,12 +215,18 @@ def main():
     run('unsquashfs', '-processors', '2', '-d', str(scratch/'rootfs'), str(scratch/'rootfs.squashfs'))
     rootfs = scratch/'rootfs'
     public_modes = verify_public_permissions(rootfs)
-    distro = json.loads((evidence/'distro-manifest.json').read_text())
-    if (distro.get('manifest_version') != 1 or
-            distro.get('config', {}).get('distribution') != 'ubuntu' or
-            distro['config'].get('release') != lock['podvm']['release']):
-        raise ValueError('unexpected upstream distro manifest')
-    packages = {package['name']:package['version'] for package in distro['packages']}
+    os_release = dict(line.split('=', 1) for line in (rootfs/'usr/lib/os-release').read_text().splitlines()
+                      if '=' in line)
+    if (os_release['ID'].strip('"') != lock['podvm']['distribution'] or
+            os_release['VERSION_CODENAME'].strip('"') != lock['podvm']['release']):
+        raise ValueError('unexpected distribution in guest root')
+    installed = run('dpkg-query', '--admindir='+str(rootfs/'var/lib/dpkg'), '--show',
+                    '--showformat=${db:Status-Status}\t${Package}\t${Version}\n').decode()
+    packages = {}
+    for line in installed.splitlines():
+        status, name, version = line.split('\t')
+        if status == 'installed':
+            packages[name] = version
     if packages.get('systemd-boot-efi') != lock['podvm']['systemd_stub_package_version']:
         raise ValueError('systemd-stub package differs from supported version')
     for name in ('python3', 'systemd-timesyncd', 'cryptsetup', 'e2fsprogs', 'linux-image-generic'):
@@ -230,18 +243,18 @@ def main():
     binaries = {}
     expected = {name: item['binary_sha256'] for name, item in lock['guest_components']['binaries'].items()}
     expected['kata-agent'] = lock['kata_agent']['binary_sha256']
-    # Compare actual APF/PUD to this build's payload, not an earlier image.
-    with tarfile.open(source/'artifacts/guest-payload.tar') as payload:
-        for name in ('agent-protocol-forwarder', 'process-user-data'):
-            member = payload.getmember('./usr/local/bin/'+name)
-            expected[name] = hashlib.sha256(payload.extractfile(member).read()).hexdigest()
+    for name in ('agent-protocol-forwarder', 'process-user-data'):
+        expected[name] = digest(args.binaries_tree/'usr/local/bin'/name)
     for name, wanted in expected.items():
         path = rootfs/'usr/local/bin'/name
         if digest(path) != wanted:
-            raise ValueError('guest binary differs from pinned release or current payload: '+name)
+            raise ValueError('guest binary differs from pinned release or current build: '+name)
         binaries[name] = wanted
     if digest(rootfs/'pause_bundle/rootfs/pause') != lock['pause_image']['binary_sha256']:
         raise ValueError('guest pause binary differs from locked image')
+    pause_config = 'pause_bundle/config.json'
+    if digest(rootfs/pause_config) != digest(args.binaries_tree/pause_config):
+        raise ValueError('guest pause configuration differs from the build bundle')
     copied_sections = rootfs/'tmp/openshell-uki-sections'
     copied_sections.mkdir()
     for name, content in sections.items():
@@ -259,7 +272,7 @@ def main():
                'expected_rtmr2_sha384':rtmr2.hex(), 'linux_events':linux_events,
                'systemd_stub':sections['.sdmagic'].decode().strip('\0'),
                'expected_rtmr1_sha384':refs['measurement.ecs.rtmr_1.sha384'][0],
-               'distro_packages':packages, 'distro_manifest_sha256':digest(evidence/'distro-manifest.json'),
+               'distro_packages':packages,
                'section_events':events, 'binaries':binaries,
                'public_input_modes':public_modes,
                'kernel':sections.get('.uname', b'').rstrip(b'\0').decode(),
