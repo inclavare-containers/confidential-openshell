@@ -16,6 +16,8 @@ def main() -> int:
     parser.add_argument("--kbs-url", required=True)
     parser.add_argument("--kbs-ca", required=True, type=pathlib.Path)
     parser.add_argument("--registry-ca", action="append", type=pathlib.Path, default=[])
+    parser.add_argument("--image-pull-proxy", metavar="URL",
+                        help="proxy for HTTPS image pulls (e.g. http://192.0.2.10:3128)")
     parser.add_argument("--attestation-policy-selector", default="openshell-tdx")
     args = parser.parse_args()
     endpoint = args.kbs_url.rstrip('/')
@@ -42,6 +44,10 @@ kbs_cert = {json.dumps(ca)}
 [image]
 work_dir = "/var/lib/confidential-containers/image"
 extra_root_certificates = {json.dumps(registry_cas)}
+'''
+    if args.image_pull_proxy is not None:
+        cdh += f'''[image.image_pull_proxy]
+https_proxy = {json.dumps(args.image_pull_proxy)}
 '''
     policy = "package agent_policy\nimport rego.v1\ndefault allow := false\n"
     values = {"aa.toml": aa, "cdh.toml": cdh, "policy.rego": policy}
