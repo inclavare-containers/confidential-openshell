@@ -10,6 +10,7 @@ use crate::config::{
     KubernetesComputeConfig, KubernetesControlConnection, OperatorNamespaceAllowlist,
     WorkspaceMode, is_dns_1123_label, managed_namespace, validate_managed_namespace_name,
 };
+use crate::guest_egress;
 use crate::isolation::{
     BOUNDARY_PAIR_LABEL, BOUNDARY_ROLE_LABEL, KubernetesControlPath,
     KubernetesSandboxRuntimeBoundarySpec, KubernetesSupervisorClaim,
@@ -313,7 +314,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
 /// Timeout for individual Kubernetes API calls (create, delete, get).
 /// This prevents gRPC handlers from blocking indefinitely when the k8s
 /// API server is unreachable or slow.
-const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const KUBE_API_TIMEOUT: Duration = Duration::from_secs(30);
 const OPENSHIFT_SCC_ALLOCATOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// A controller may update Sandbox status between our GET and UID-guarded DELETE.
 /// Bound retries so a constantly changing or independently modified CR stays fenced.
@@ -3608,7 +3609,15 @@ impl KubernetesComputeDriver {
         )
         .await?;
         let control_policy = self
-            .ensure_sandbox_runtime_control_policy(namespace, names, sandbox_id, owner)
+            .ensure_sandbox_runtime_control_policy(namespace, names, sandbox_id, owner.clone())
+            .await?;
+        let egress_targets =
+            guest_egress::targets(&expected_workload, self.confidential.initdata.cdh_toml())
+                .map_err(|error| {
+                    KubernetesDriverError::Precondition(format!("parse cdh.toml: {error}"))
+                })?;
+        let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
+        guest_egress::ensure_policy(&policies, namespace, sandbox_id, owner, &egress_targets)
             .await?;
         let services = Api::<Service>::namespaced(self.client.clone(), namespace);
         let service_ip: std::net::IpAddr = services
@@ -3627,7 +3636,6 @@ impl KubernetesComputeDriver {
                     "invalid boundary Service ClusterIP: {error}"
                 ))
             })?;
-        let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
         let fence = policies
             .get(&names.workload_policy)
             .await
@@ -17700,5 +17708,6 @@ mod tests {
         assert_eq!(init_containers, vec![bootstrap, workspace_init]);
     }
     // Port the pinned native lifecycle regressions with only fixture adaptation.
+    include!("guest_egress_tests.rs");
     include!("lifecycle_tests.rs");
 }

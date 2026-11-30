@@ -61,6 +61,12 @@ impl GuestInitdata {
         Ok(Self { base })
     }
 
+    pub(super) fn cdh_toml(&self) -> &str {
+        self.base["data"]["cdh.toml"]
+            .as_str()
+            .expect("validated initdata cdh.toml")
+    }
+
     pub fn with_registry_ca(mut self, ca_path: &Path) -> Result<Self, String> {
         let ca = std::fs::read_to_string(ca_path).map_err(|error| {
             format!(

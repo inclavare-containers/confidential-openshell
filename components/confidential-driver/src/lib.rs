@@ -3,6 +3,7 @@
 
 mod bootstrap;
 mod confidential;
+mod guest_egress;
 mod launch;
 // Compile unchanged modules from the pinned upstream checkout. They resolve
 // crate:: references against this driver and retain their upstream tests.
