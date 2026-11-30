@@ -1,0 +1,75 @@
+From 7c0221734d9dd208c5fb3b830a6d159331238df0 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:42:19 +0800
+Subject: [PATCH] node: return unpublish cleanup errors
+
+Remove the kubelet target without recursing and leave mount information available if target cleanup fails. Return filesystem errors so kubelet can retry.
+
+Upstream-Status: Pending
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/node_publish_target_test.go | 32 ++++++++++++++++++++++++++
+ pkg/driver/nodeserver.go               |  8 +++----
+ 2 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/pkg/driver/node_publish_target_test.go b/pkg/driver/node_publish_target_test.go
+index cd3c00c8..43d21869 100644
+--- a/pkg/driver/node_publish_target_test.go
++++ b/pkg/driver/node_publish_target_test.go
+@@ -121,3 +121,35 @@ func TestNodeUnpublishVolumeChecksTargetOwner(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestNodeUnpublishVolumeRetriesAfterCleanupError(t *testing.T) {
++	node, published, infoPath := publishTestTarget(t)
++	req := &csi.NodeUnpublishVolumeRequest{VolumeId: published.VolumeId, TargetPath: published.TargetPath}
++	file := filepath.Join(req.TargetPath, "data")
++	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := node.NodeUnpublishVolume(t.Context(), req); status.Code(err) != codes.Internal {
++		t.Fatalf("non-empty target returned %v, want Internal", err)
++	}
++	data, err := os.ReadFile(file)
++	if err != nil || string(data) != "keep" {
++		t.Fatalf("failed cleanup changed target contents: %q, %v", data, err)
++	}
++	if _, err := os.Stat(infoPath); err != nil {
++		t.Fatalf("failed cleanup lost mountInfo.json: %v", err)
++	}
++	if err := os.Remove(file); err != nil {
++		t.Fatal(err)
++	}
++	for range 2 { // Retry, then check that unpublish is idempotent.
++		if _, err := node.NodeUnpublishVolume(t.Context(), req); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, path := range []string{req.TargetPath, filepath.Dir(infoPath)} {
++		if _, err := os.Stat(path); !os.IsNotExist(err) {
++			t.Fatalf("unpublish left %s: %v", path, err)
++		}
++	}
++}
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index a51ea829..edf5bdc3 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -320,12 +320,12 @@ func (ns *nodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubl
+ 		return nil, status.Errorf(codes.Internal, "failed to read existing mountInfo.json: %v", err)
+ 	}
+ 
+-	if err := os.RemoveAll(volumeDir); err != nil {
+-		nsLogger.Printf("WARNING: failed to remove kata direct volume dir %s: %v", volumeDir, err)
++	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
++		return nil, status.Errorf(codes.Internal, "failed to remove target path %s: %v", targetPath, err)
+ 	}
+ 
+-	if err := os.RemoveAll(targetPath); err != nil {
+-		nsLogger.Printf("WARNING: failed to remove target path %s: %v", targetPath, err)
++	if err := os.RemoveAll(volumeDir); err != nil {
++		return nil, status.Errorf(codes.Internal, "failed to remove kata direct volume dir %s: %v", volumeDir, err)
+ 	}
+ 
+ 	nsLogger.Printf("NodeUnpublishVolume: %s unpublished", volumeID)
