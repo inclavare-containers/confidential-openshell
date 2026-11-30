@@ -308,7 +308,7 @@ def generate(pod: dict, *, role: str, tools_dir: pathlib.Path,
         settings_path = work / "settings.json"
         pod_path.write_text(json.dumps(_genpolicy_pod(pod, role), separators=(",", ":")) + "\n")
         rules = tools["rules.rego"].read_text()
-        if workspace_mounts:
+        if role == "workload" and runtime_class == "kata-remote":
             rules += "\n" + WORKLOAD_EXTENSION.read_text()
         rules_path.write_text(_compact_rules(rules))
         settings = _settings(json.loads(tools["genpolicy-settings.json"].read_text()), pause_image, oci_version)
