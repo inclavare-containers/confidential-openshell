@@ -1,0 +1,308 @@
+From 309f4777684c29fcb2fdc347e4148909782859cb Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 17:27:31 +0800
+Subject: [PATCH] controller: honor capacity limits when creating volumes
+
+Pass the capacity limit to provisioning without a content source. Check the GiB allocation and int32 bounds before creating a new cloud disk.
+
+Upstream-Status: Pending
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/capacity_test.go           | 49 +++++++++++++++++++++++++++
+ pkg/driver/controllerserver.go        |  8 ++++-
+ pkg/driver/nodeserver.go              |  2 +-
+ pkg/provider/aws/provider.go          |  9 ++---
+ pkg/provider/azure/provider.go        |  8 +++--
+ pkg/provider/capacity_test.go         | 38 +++++++++++++++++++++
+ pkg/provider/interface.go             | 26 +++++++++++---
+ pkg/provider/libvirt/provider.go      |  2 +-
+ pkg/provider/libvirt/provider_test.go |  4 +--
+ 9 files changed, 131 insertions(+), 15 deletions(-)
+ create mode 100644 pkg/provider/capacity_test.go
+
+diff --git a/pkg/driver/capacity_test.go b/pkg/driver/capacity_test.go
+index 821bfa28..a9aa505f 100644
+--- a/pkg/driver/capacity_test.go
++++ b/pkg/driver/capacity_test.go
+@@ -4,9 +4,11 @@
+ package driver
+ 
+ import (
++	"context"
+ 	"os"
+ 	"testing"
+ 
++	"github.com/confidential-devhub/caa-csi-block-driver/pkg/provider"
+ 	_ "github.com/confidential-devhub/caa-csi-block-driver/pkg/provider/libvirt"
+ 	"github.com/container-storage-interface/spec/lib/go/csi"
+ 	"google.golang.org/grpc/codes"
+@@ -28,6 +30,53 @@ func libvirtCreateRequest(t *testing.T) *csi.CreateVolumeRequest {
+ 	}
+ }
+ 
++func TestCreateVolumeLibvirtLimitOnly(t *testing.T) {
++	const limit = 32 << 20
++	req := libvirtCreateRequest(t)
++	req.CapacityRange = &csi.CapacityRange{LimitBytes: limit}
++	server := &controllerServer{store: &volumeStore{dir: t.TempDir()}}
++	resp, err := server.CreateVolume(t.Context(), req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	record, err := server.store.Load(req.Name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	file, err := os.Stat(record.Path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if resp.Volume.CapacityBytes != limit || file.Size() != limit {
++		t.Fatalf("reported %d and provisioned %d bytes, want %d", resp.Volume.CapacityBytes, file.Size(), limit)
++	}
++}
++
++type limitedCapacityProvider struct {
++	provider.BlockVolumeProvider
++	limit int64
++}
++
++func (p *limitedCapacityProvider) CreateVolume(_ context.Context, _ string, _, limit int64) (*provider.VolumeInfo, error) {
++	p.limit = limit
++	return nil, provider.ErrCapacityOutOfRange
++}
++
++func TestCreateVolumeReportsProviderCapacityError(t *testing.T) {
++	p := &limitedCapacityProvider{}
++	provider.RegisterProvider("limited-capacity-test", func(map[string]string) (provider.BlockVolumeProvider, error) { return p, nil })
++	req := libvirtCreateRequest(t)
++	req.Parameters = map[string]string{"cloudProvider": "limited-capacity-test"}
++	req.CapacityRange = &csi.CapacityRange{RequiredBytes: 1536 << 20, LimitBytes: 1536 << 20}
++	server := &controllerServer{store: &volumeStore{dir: t.TempDir()}}
++	if _, err := server.CreateVolume(t.Context(), req); status.Code(err) != codes.OutOfRange {
++		t.Fatalf("CreateVolume returned %v, want OutOfRange", err)
++	}
++	if p.limit != req.CapacityRange.LimitBytes {
++		t.Fatalf("provider received limit %d, want %d", p.limit, req.CapacityRange.LimitBytes)
++	}
++}
++
+ func TestCreateVolumeRecoveredLibvirtCapacity(t *testing.T) {
+ 	const actual = 32 << 20
+ 	req := libvirtCreateRequest(t)
+diff --git a/pkg/driver/controllerserver.go b/pkg/driver/controllerserver.go
+index 5d867f22..9be5cf52 100644
+--- a/pkg/driver/controllerserver.go
++++ b/pkg/driver/controllerserver.go
+@@ -114,6 +114,9 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 	capacity := required
+ 	if capacity == 0 {
+ 		capacity = 1 << 30 // default 1 GiB
++		if src == nil && limit > 0 {
++			capacity = min(capacity, limit)
++		}
+ 	}
+ 	checkCapacity := func(size int64) error {
+ 		if src != nil {
+@@ -193,7 +196,10 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 			return nil, status.Error(codes.InvalidArgument, "unsupported VolumeContentSource type")
+ 		}
+ 	} else {
+-		volInfo, err = p.CreateVolume(ctx, req.GetName(), capacity)
++		volInfo, err = p.CreateVolume(ctx, req.GetName(), capacity, limit)
++	}
++	if errors.Is(err, provider.ErrCapacityOutOfRange) {
++		return nil, status.Error(codes.OutOfRange, err.Error())
+ 	}
+ 	if err != nil {
+ 		return nil, status.Errorf(codes.Internal, "provider.CreateVolume failed: %v", err)
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index 257a77c5..6a12f309 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -161,7 +161,7 @@ func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
+ 		}
+ 	}
+ 
+-	volInfo, err := p.CreateVolume(ctx, volumeID, sizeBytes)
++	volInfo, err := p.CreateVolume(ctx, volumeID, sizeBytes, 0)
+ 	if err != nil {
+ 		return nil, status.Errorf(codes.Internal, "provider.CreateVolume failed: %v", err)
+ 	}
+diff --git a/pkg/provider/aws/provider.go b/pkg/provider/aws/provider.go
+index b15cd273..459f0816 100644
+--- a/pkg/provider/aws/provider.go
++++ b/pkg/provider/aws/provider.go
+@@ -144,7 +144,7 @@ func newEC2Client(cfg Config) (*ec2.Client, error) {
+ 	return ec2.NewFromConfig(awsCfg), nil
+ }
+ 
+-func (p *AWSProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*provider.VolumeInfo, error) {
++func (p *AWSProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes, limitBytes int64) (*provider.VolumeInfo, error) {
+ 
+ 	if p.config.AvailabilityZone == "" {
+ 		return nil, fmt.Errorf("awsAvailabilityZone is required to create volumes")
+@@ -159,10 +159,11 @@ func (p *AWSProvider) CreateVolume(ctx context.Context, volumeID string, sizeByt
+ 		return p.GetVolumeInfo(ctx, volumeID)
+ 	}
+ 
+-	sizeGiB := int32((sizeBytes + 1024*1024*1024 - 1) / (1024 * 1024 * 1024))
+-	if sizeGiB == 0 {
+-		sizeGiB = 1
++	allocated, err := provider.RoundGiBVolumeSize(sizeBytes, limitBytes)
++	if err != nil {
++		return nil, err
+ 	}
++	sizeGiB := int32(allocated >> 30)
+ 
+ 	logger.Printf("Creating EBS volume %s (%d GiB, type=%s, az=%s)",
+ 		volumeID, sizeGiB, p.config.VolumeType, p.config.AvailabilityZone)
+diff --git a/pkg/provider/azure/provider.go b/pkg/provider/azure/provider.go
+index 3b2ba5b7..b6af1c60 100644
+--- a/pkg/provider/azure/provider.go
++++ b/pkg/provider/azure/provider.go
+@@ -211,7 +211,7 @@ func (p *AzureProvider) buildDiskProperties(creationData *armcompute.CreationDat
+ 	return props
+ }
+ 
+-func (p *AzureProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*provider.VolumeInfo, error) {
++func (p *AzureProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes, limitBytes int64) (*provider.VolumeInfo, error) {
+ 	ctx, cancel := context.WithTimeout(ctx, waitTimeout)
+ 	defer cancel()
+ 
+@@ -230,7 +230,11 @@ func (p *AzureProvider) CreateVolume(ctx context.Context, volumeID string, sizeB
+ 		return p.GetVolumeInfo(ctx, volumeID)
+ 	}
+ 
+-	sizeGiB := bytesToGiB(sizeBytes)
++	allocated, err := provider.RoundGiBVolumeSize(sizeBytes, limitBytes)
++	if err != nil {
++		return nil, err
++	}
++	sizeGiB := int32(allocated / gib)
+ 	logger.Printf("Creating Azure Managed Disk %s (%d GiB, sku=%s, location=%s)",
+ 		name, sizeGiB, p.config.DiskSKU, p.config.Location)
+ 
+diff --git a/pkg/provider/capacity_test.go b/pkg/provider/capacity_test.go
+new file mode 100644
+index 00000000..f0751aa7
+--- /dev/null
++++ b/pkg/provider/capacity_test.go
+@@ -0,0 +1,38 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package provider
++
++import (
++	"errors"
++	"math"
++	"testing"
++)
++
++func TestRoundGiBVolumeSize(t *testing.T) {
++	const gib = 1 << 30
++	const maxBytes = math.MaxInt32 * gib
++	for _, tc := range []struct {
++		name              string
++		size, limit, want int64
++	}{
++		{"minimum GiB", 1, gib, gib},
++		{"round up within limit", gib + 1, 2 * gib, 2 * gib},
++		{"round up above limit", gib + 1, 2*gib - 1, 0},
++		{"largest representable GiB", maxBytes - 1, maxBytes, maxBytes},
++		{"above int32 after rounding", maxBytes + 1, 0, 0},
++		{"four EiB", 1 << 62, 0, 0},
++		{"largest byte count", math.MaxInt64, 0, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := RoundGiBVolumeSize(tc.size, tc.limit)
++			if tc.want == 0 {
++				if !errors.Is(err, ErrCapacityOutOfRange) {
++					t.Fatalf("size %d returned %d, %v, want capacity error", tc.size, got, err)
++				}
++			} else if err != nil || got != tc.want {
++				t.Fatalf("size %d returned %d, %v, want %d bytes", tc.size, got, err, tc.want)
++			}
++		})
++	}
++}
+diff --git a/pkg/provider/interface.go b/pkg/provider/interface.go
+index 4394d091..5672f3a1 100644
+--- a/pkg/provider/interface.go
++++ b/pkg/provider/interface.go
+@@ -3,7 +3,25 @@
+ 
+ package provider
+ 
+-import "context"
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math"
++)
++
++// ErrCapacityOutOfRange means the requested size cannot fit within the limit.
++var ErrCapacityOutOfRange = errors.New("unsupported capacity range")
++
++// RoundGiBVolumeSize returns a whole-GiB size representable by a cloud API's int32 field.
++func RoundGiBVolumeSize(sizeBytes, limitBytes int64) (int64, error) {
++	const gib = 1 << 30
++	sizeGiB := 1 + (max(1, sizeBytes)-1)/gib
++	if sizeGiB > math.MaxInt32 || (limitBytes > 0 && sizeGiB > limitBytes/gib) {
++		return 0, fmt.Errorf("%w: cannot allocate %d GiB with a limit of %d bytes", ErrCapacityOutOfRange, sizeGiB, limitBytes)
++	}
++	return sizeGiB * gib, nil
++}
+ 
+ // VolumeInfo holds provider-agnostic metadata about a block volume.
+ type VolumeInfo struct {
+@@ -18,9 +36,9 @@ type VolumeInfo struct {
+ // All mutating methods must be idempotent: repeated calls with the same
+ // arguments should produce the same result without side effects.
+ type BlockVolumeProvider interface {
+-	// CreateVolume provisions a new block volume of the given size.
+-	// Returns existing volume info if the volume already exists (idempotent).
+-	CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*VolumeInfo, error)
++	// CreateVolume provisions at least sizeBytes without exceeding a nonzero limitBytes.
++	// If the volume already exists, it returns that volume's actual size.
++	CreateVolume(ctx context.Context, volumeID string, sizeBytes, limitBytes int64) (*VolumeInfo, error)
+ 	// DeleteVolume removes a block volume.
+ 	// Returns nil if the volume does not exist (idempotent).
+ 	DeleteVolume(ctx context.Context, volumeID string) error
+diff --git a/pkg/provider/libvirt/provider.go b/pkg/provider/libvirt/provider.go
+index da769d08..e4f1a3d1 100644
+--- a/pkg/provider/libvirt/provider.go
++++ b/pkg/provider/libvirt/provider.go
+@@ -68,7 +68,7 @@ func (p *LibvirtProvider) volumePath(volumeID string) string {
+ 	return filepath.Join(p.config.PoolPath, volumeFilePrefix+volumeID+rawSuffix)
+ }
+ 
+-func (p *LibvirtProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*provider.VolumeInfo, error) {
++func (p *LibvirtProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes, _ int64) (*provider.VolumeInfo, error) {
+ 	if err := validateID(volumeID); err != nil {
+ 		return nil, err
+ 	}
+diff --git a/pkg/provider/libvirt/provider_test.go b/pkg/provider/libvirt/provider_test.go
+index b4bc30ef..469c54f7 100644
+--- a/pkg/provider/libvirt/provider_test.go
++++ b/pkg/provider/libvirt/provider_test.go
+@@ -257,7 +257,7 @@ func TestCreateVolume_FileCreation(t *testing.T) {
+ 	p := newTestProvider(t)
+ 	volPath := p.volumePath("new-vol")
+ 
+-	_, err := p.CreateVolume(ctx, "new-vol", 1024*1024)
++	_, err := p.CreateVolume(ctx, "new-vol", 1024*1024, 0)
+ 	// mkfs.ext4 may not be available in the test env
+ 	if err != nil {
+ 		if errors.Is(err, exec.ErrNotFound) {
+@@ -283,7 +283,7 @@ func TestCreateVolume_Idempotent(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 
+-	info, err := p.CreateVolume(ctx, "idempotent-vol", 2048)
++	info, err := p.CreateVolume(ctx, "idempotent-vol", 2048, 0)
+ 	if err != nil {
+ 		t.Fatalf("CreateVolume on existing file should reuse: %v", err)
+ 	}
