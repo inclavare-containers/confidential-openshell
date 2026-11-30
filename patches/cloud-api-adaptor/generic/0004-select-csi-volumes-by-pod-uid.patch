@@ -1,0 +1,864 @@
+From 0491a7e386a5ef5cf27d75a4c8546ad05c82f7dc Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:37:59 +0800
+Subject: [PATCH] csi: select cloud volumes by Pod UID
+
+Kata may provide only a Pod name and namespace in CreateVM. Resolve its
+UID once when CSI paths exist and use it for the attachment list and the
+proxy scan. When CreateVM selects no CSI disks, the proxy skips its scan
+so it cannot advertise a disk the PodVM never attached.
+
+Upstream-Status: Pending (related to https://github.com/confidential-containers/cloud-api-adaptor/pull/3299)
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../pkg/adaptor/cloud/cloud.go                | 14 ++-
+ .../pkg/adaptor/cloud/cloud_test.go           | 86 ++++++++++++++++++-
+ .../pkg/adaptor/cloud/types.go                |  1 +
+ .../pkg/adaptor/k8sops/peerpod.go             | 28 ++++--
+ .../pkg/adaptor/proxy/cloud_volumes_test.go   | 67 +++++++--------
+ .../pkg/adaptor/proxy/proxy.go                |  8 +-
+ .../pkg/adaptor/proxy/proxy_test.go           |  6 +-
+ .../pkg/adaptor/proxy/service.go              | 36 +++-----
+ .../pkg/adaptor/proxy/service_test.go         |  6 +-
+ src/cloud-api-adaptor/pkg/util/cloud.go       | 39 ++++++---
+ .../pkg/util/cloud_csi_test.go                | 30 +++----
+ 11 files changed, 210 insertions(+), 111 deletions(-)
+
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud.go b/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud.go
+index 90728d07..746c5097 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud.go
+@@ -196,7 +196,15 @@ func (s *cloudService) CreateVM(ctx context.Context, req *pb.CreateVMRequest) (r
+ 	image := util.GetImageFromAnnotation(req.Annotations)
+ 
+ 	// Get CSI volumes that need to be attached to the PodVM
+-	csiVolumes := util.GetCSIVolumesForPod(req.Annotations)
++	podUID := util.GetPodUID(req.Annotations)
++	volumePaths := util.ReadCSIVolumePaths()
++	if podUID == "" && len(volumePaths) > 0 {
++		podUID, err = s.ppService.GetPodUID(ctx, pod, namespace)
++		if err != nil {
++			return nil, fmt.Errorf("resolve Pod UID for CSI volumes: %w", err)
++		}
++	}
++	csiVolumes := util.GetCSIVolumesForPod(volumePaths, podUID)
+ 	if len(csiVolumes) > 0 {
+ 		logger.Printf("Found %d CSI volumes to attach to PodVM", len(csiVolumes))
+ 	}
+@@ -320,6 +328,7 @@ func (s *cloudService) CreateVM(ctx context.Context, req *pb.CreateVMRequest) (r
+ 		id:           sid,
+ 		podName:      pod,
+ 		podNamespace: namespace,
++		podUID:       podUID,
+ 		netNSPath:    netNSPath,
+ 		agentProxy:   agentProxy,
+ 		podNetwork:   podNetworkConfig,
+@@ -402,10 +411,11 @@ func (s *cloudService) StartVM(ctx context.Context, req *pb.StartVMRequest) (res
+ 	}
+ 
+ 	errCh := make(chan error)
++	hasCSIVolumes := len(sandbox.spec.Volumes) > 0
+ 	go func() {
+ 		defer close(errCh)
+ 
+-		if err := sandbox.agentProxy.Start(context.Background(), serverURL, instance.VolumeDevices); err != nil {
++		if err := sandbox.agentProxy.Start(context.Background(), serverURL, instance.VolumeDevices, sandbox.podUID, hasCSIVolumes); err != nil {
+ 			logger.Printf("error running agent proxy: %v", err)
+ 			errCh <- err
+ 		}
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud_test.go b/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud_test.go
+index 7c326dbf..ee35a4a8 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/cloud/cloud_test.go
+@@ -5,23 +5,31 @@ package cloud
+ 
+ import (
+ 	"context"
++	"encoding/base64"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
+ 	"net/netip"
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"sync/atomic"
+ 	"testing"
+ 
+ 	cri "github.com/containerd/containerd/pkg/cri/annotations"
+ 	pb "github.com/kata-containers/kata-containers/src/runtime/protocols/hypervisor"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
++	"k8s.io/client-go/rest"
+ 
++	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/adaptor/k8sops"
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/adaptor/proxy"
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/forwarder"
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/podnetwork"
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/podnetwork/tunneler"
++	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/util"
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/util/tlsutil"
+ 	provider "github.com/confidential-containers/cloud-api-adaptor/src/cloud-providers"
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-providers/util/cloudinit"
+@@ -56,12 +64,16 @@ func (p *mockProvider) SelectInstanceType(ctx context.Context, vCPU int64, memor
+ }
+ 
+ type mockProxy struct {
+-	readyCh    chan struct{}
+-	stopCh     chan struct{}
+-	socketPath string
++	readyCh       chan struct{}
++	stopCh        chan struct{}
++	socketPath    string
++	podUID        string
++	hasCSIVolumes bool
+ }
+ 
+-func (p *mockProxy) Start(ctx context.Context, serverURL *url.URL, _ map[string]string) error {
++func (p *mockProxy) Start(ctx context.Context, serverURL *url.URL, _ map[string]string, podUID string, hasCSIVolumes bool) error {
++	p.podUID = podUID
++	p.hasCSIVolumes = hasCSIVolumes
+ 	close(p.readyCh)
+ 	<-p.stopCh
+ 	return nil
+@@ -162,6 +174,72 @@ func TestCloudService(t *testing.T) {
+ 	assert.NotNil(t, res3)
+ }
+ 
++func TestCreateVMSelectsCSIVolumes(t *testing.T) {
++	ctx := context.Background()
++	directVolumes := t.TempDir()
++	previousDir := util.KataDirectVolumesDir
++	util.KataDirectVolumesDir = directVolumes
++	t.Cleanup(func() { util.KataDirectVolumesDir = previousDir })
++	t.Setenv("CLOUD_PROVIDER", "")
++	t.Setenv("KUBERNETES_SERVICE_HOST", "")
++
++	cfg := &ServerConfig{PodsDir: t.TempDir(), ForwarderPort: forwarder.DefaultListenPort}
++	s := NewService(&mockProvider{}, &mockProxyFactory{}, &mockWorkerNode{}, cfg).(*cloudService)
++	req := &pb.CreateVMRequest{
++		Id: "empty-scan",
++		Annotations: map[string]string{
++			cri.SandboxNamespace: "default",
++			cri.SandboxName:      "pod-a",
++		},
++	}
++	_, err := s.CreateVM(ctx, req)
++	require.NoError(t, err)
++	sandbox, err := s.getSandbox(sandboxID(req.Id))
++	require.NoError(t, err)
++	require.Empty(t, sandbox.spec.Volumes)
++	require.Empty(t, sandbox.podUID)
++
++	for _, uid := range []string{"uid-a", "uid-b"} {
++		target := "/var/lib/kubelet/pods/" + uid + "/volumes/kubernetes.io~csi/pvc/mount"
++		record := filepath.Join(directVolumes, base64.URLEncoding.EncodeToString([]byte(target)))
++		require.NoError(t, os.Mkdir(record, 0o755))
++		data := []byte(fmt.Sprintf(`{"device":"disk-%s"}`, uid))
++		require.NoError(t, os.WriteFile(filepath.Join(record, "mountInfo.json"), data, 0o644))
++	}
++
++	req.Id = "with-volumes"
++	_, err = s.CreateVM(ctx, req)
++	require.ErrorContains(t, err, "resolve Pod UID for CSI volumes")
++
++	var podGets atomic.Int32
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /api/v1/namespaces/default/pods/pod-a", func(w http.ResponseWriter, r *http.Request) {
++		podGets.Add(1)
++		w.Header().Set("Content-Type", "application/json")
++		_, err := io.WriteString(w, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a","namespace":"default","uid":"uid-a"}}`)
++		assert.NoError(t, err)
++	})
++	server := httptest.NewServer(mux)
++	t.Cleanup(server.Close)
++	s.ppService, err = k8sops.NewPeerPodServiceWithConfig("test", &rest.Config{Host: server.URL})
++	require.NoError(t, err)
++
++	_, err = s.CreateVM(ctx, req)
++	require.NoError(t, err)
++	// StartVM performs a separate Pod GET to register the PeerPod owner.
++	require.Equal(t, int32(1), podGets.Load())
++	sandbox, err = s.getSandbox(sandboxID(req.Id))
++	require.NoError(t, err)
++	require.Equal(t, []provider.CloudVolume{{DiskID: "disk-uid-a"}}, sandbox.spec.Volumes)
++	_, err = s.StartVM(ctx, &pb.StartVMRequest{Id: req.Id})
++	require.NoError(t, err)
++	agentProxy := sandbox.agentProxy.(*mockProxy)
++	require.Equal(t, "uid-a", agentProxy.podUID)
++	require.True(t, agentProxy.hasCSIVolumes)
++	_, err = s.StopVM(ctx, &pb.StopVMRequest{Id: req.Id})
++	require.NoError(t, err)
++}
++
+ func TestCreateVMTLSProfilePropagation(t *testing.T) {
+ 	ctx := context.Background()
+ 	dir := t.TempDir()
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/cloud/types.go b/src/cloud-api-adaptor/pkg/adaptor/cloud/types.go
+index a3aa2349..a5f9ae92 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/cloud/types.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/cloud/types.go
+@@ -37,6 +37,7 @@ type cloudService struct {
+ type sandboxID string
+ 
+ type sandbox struct {
++	podUID       string
+ 	agentProxy   proxy.AgentProxy
+ 	podNetwork   *tunneler.Config
+ 	cloudConfig  *cloudinit.CloudConfig
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/k8sops/peerpod.go b/src/cloud-api-adaptor/pkg/adaptor/k8sops/peerpod.go
+index 918908da..fd615cfd 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/k8sops/peerpod.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/k8sops/peerpod.go
+@@ -44,11 +44,16 @@ func NewPeerPodService() (*PeerPodService, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("NewPeerPodService: failed to get config: %w", err)
+ 	}
++	return NewPeerPodServiceWithConfig(cloudProvider, config)
++}
+ 
++// NewPeerPodServiceWithConfig creates a service using an explicit Kubernetes client configuration.
++func NewPeerPodServiceWithConfig(cloudProvider string, config *rest.Config) (*PeerPodService, error) {
+ 	clientset, err := getClient(config)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("NewPeerPodService: failed to create clientset: %w", err)
+ 	}
++	config = rest.CopyConfig(config)
+ 	config.GroupVersion = &schema.GroupVersion{Group: peerPodV1alpha1.GroupVersion.Group, Version: peerPodV1alpha1.GroupVersion.Version}
+ 	config.NegotiatedSerializer = scheme.Codecs.WithoutConversion()
+ 	config.APIPath = "/apis"
+@@ -83,17 +88,28 @@ func (s *PeerPodService) newPeerPod(pod *v1.Pod, instanceID string) *peerPodV1al
+ 	return &pp
+ }
+ 
+-func (s *PeerPodService) getPod(podname string, podns string) (*v1.Pod, error) {
+-	pod, err := s.client.CoreV1().Pods(podns).Get(context.TODO(), podname, metav1.GetOptions{})
++func (s *PeerPodService) getPod(ctx context.Context, podname string, podns string) (*v1.Pod, error) {
++	return s.client.CoreV1().Pods(podns).Get(ctx, podname, metav1.GetOptions{})
++}
++
++// GetPodUID resolves the UID for a Pod identified by name and namespace.
++func (s *PeerPodService) GetPodUID(ctx context.Context, podname, podns string) (string, error) {
++	if s == nil {
++		return "", errors.New("PeerPodService Kubernetes client is unavailable")
++	}
++	pod, err := s.getPod(ctx, podname, podns)
+ 	if err != nil {
+-		return nil, err
++		return "", err
++	}
++	if pod.UID == "" {
++		return "", fmt.Errorf("pod %s/%s has an empty UID", podns, podname)
+ 	}
+-	return pod, nil
++	return string(pod.UID), nil
+ }
+ 
+ // make the pod an owner of a PeerPod
+ func (s *PeerPodService) OwnPeerPod(podname string, podns string, instanceID string) error {
+-	pod, err := s.getPod(podname, podns)
++	pod, err := s.getPod(context.TODO(), podname, podns)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -112,7 +128,7 @@ func (s *PeerPodService) OwnPeerPod(podname string, podns string, instanceID str
+ 
+ // remove finalizer from PeerPod
+ func (s *PeerPodService) ReleasePeerPod(podname string, podns string, instanceID string) error {
+-	pod, err := s.getPod(podname, podns)
++	pod, err := s.getPod(context.TODO(), podname, podns)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
+index 189ce09a..eafd9192 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
+@@ -46,6 +46,8 @@ func TestCloudVolumes_SingleVolumeAnnotation(t *testing.T) {
+ 	}
+ 
+ 	podUID := "pod-uid-111"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-test/mount"
+ 
+ 	writeTestMountInfo(t, dir, volPath, map[string]interface{}{
+@@ -58,9 +60,6 @@ func TestCloudVolumes_SingleVolumeAnnotation(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-cloud-vol").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(&pb.Mount{
+ 			Destination: "/mnt/data",
+ 			Source:      volPath,
+@@ -94,6 +93,8 @@ func TestCloudVolumes_MultipleVolumes(t *testing.T) {
+ 	defer cleanup()
+ 
+ 	podUID := "pod-uid-222"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPathA := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-alpha/mount"
+ 	volPathB := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-bravo/mount"
+ 
+@@ -107,9 +108,6 @@ func TestCloudVolumes_MultipleVolumes(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-multi-vol").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(
+ 			&pb.Mount{Destination: "/data/a", Source: volPathA, Type: "bind"},
+ 			&pb.Mount{Destination: "/data/b", Source: volPathB, Type: "bind"},
+@@ -135,6 +133,8 @@ func TestCloudVolumes_FsTypeFromMountInfo(t *testing.T) {
+ 	defer cleanup()
+ 
+ 	podUID := "pod-uid-333"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-xfs/mount"
+ 
+ 	writeTestMountInfo(t, dir, volPath, map[string]interface{}{
+@@ -143,9 +143,6 @@ func TestCloudVolumes_FsTypeFromMountInfo(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-fstype").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(&pb.Mount{
+ 			Destination: "/mnt/xfs",
+ 			Source:      volPath,
+@@ -169,6 +166,8 @@ func TestCloudVolumes_FsTypeFallsBackToExt4(t *testing.T) {
+ 	defer cleanup()
+ 
+ 	podUID := "pod-uid-444"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-nofs/mount"
+ 
+ 	writeTestMountInfo(t, dir, volPath, map[string]interface{}{
+@@ -176,9 +175,6 @@ func TestCloudVolumes_FsTypeFallsBackToExt4(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-fstype-default").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(&pb.Mount{
+ 			Destination: "/mnt/default",
+ 			Source:      volPath,
+@@ -227,19 +223,13 @@ func TestCloudVolumes_SkipsVolumesFromOtherPods(t *testing.T) {
+ 	require.Less(t, b64.URLEncoding.EncodeToString([]byte(otherPath)), b64.URLEncoding.EncodeToString([]byte(volPath)))
+ 
+ 	tests := []struct {
+-		name        string
+-		annotations map[string]string
++		name          string
++		uid           string
++		hasCSIVolumes bool
+ 	}{
+-		{
+-			name:        "containerd sandbox uid",
+-			annotations: map[string]string{"io.kubernetes.cri.sandbox-uid": podUID},
+-		},
+-		{
+-			name: "cri-o sandbox name",
+-			annotations: map[string]string{
+-				"io.kubernetes.cri-o.SandboxName": "k8s_test-pod_default_" + podUID + "_0",
+-			},
+-		},
++		{name: "UID and volumes from CreateVM", uid: podUID, hasCSIVolumes: true},
++		{name: "no UID after an empty CreateVM scan"},
++		{name: "known UID with a late same-Pod volume", uid: podUID},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -248,19 +238,24 @@ func TestCloudVolumes_SkipsVolumesFromOtherPods(t *testing.T) {
+ 
+ 			service, cleanup := setupMockAgentAndService(t)
+ 			defer cleanup()
++			service.podUID = tt.uid
++			service.hasCSIVolumes = tt.hasCSIVolumes
+ 
+ 			writeTestMountInfo(t, dir, otherPath, map[string]interface{}{"device": "other-disk", "fstype": "ext4"})
+ 			writeTestMountInfo(t, dir, volPath, map[string]interface{}{"device": "my-disk", "fstype": "ext4"})
+ 
+ 			req := newCreateContainerRequest("test-other-pod").
+-				withAnnotations(tt.annotations).
+ 				withMounts(&pb.Mount{Destination: "/data", Source: volPath, Type: "bind"}).
+ 				build()
+ 
+ 			_, err := service.CreateContainer(context.Background(), req)
+ 			require.NoError(t, err)
+ 
+-			cvJSON := req.OCI.Annotations["io.confidentialcontainers.org.cloud_volumes"]
++			if !tt.hasCSIVolumes {
++				require.NotContains(t, req.OCI.Annotations, util.CloudVolumesAnnotationKey)
++				return
++			}
++			cvJSON := req.OCI.Annotations[util.CloudVolumesAnnotationKey]
+ 			require.NotEmpty(t, cvJSON)
+ 
+ 			var cloudVolumes map[string]map[string]string
+@@ -282,6 +277,8 @@ func TestCloudVolumes_LUNIndexSkippedVolumeConsistency(t *testing.T) {
+ 	defer cleanup()
+ 
+ 	podUID := "pod-uid-555"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 
+ 	// vol-a has matching OCI mount
+ 	volPathA := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-alpha/mount"
+@@ -302,9 +299,6 @@ func TestCloudVolumes_LUNIndexSkippedVolumeConsistency(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-lun-skip").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(
+ 			&pb.Mount{Destination: "/data/a", Source: volPathA, Type: "bind"},
+ 			// No mount for volPathB
+@@ -349,6 +343,8 @@ func TestCloudVolumes_SkipsVolumeWithNoDiskID(t *testing.T) {
+ 	defer cleanup()
+ 
+ 	podUID := "pod-uid-666"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-nodisk/mount"
+ 
+ 	writeTestMountInfo(t, dir, volPath, map[string]interface{}{
+@@ -356,9 +352,6 @@ func TestCloudVolumes_SkipsVolumeWithNoDiskID(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-no-disk").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(&pb.Mount{
+ 			Destination: "/mnt/nodisk",
+ 			Source:      volPath,
+@@ -384,6 +377,8 @@ func TestCloudVolumes_FailsWhenProviderReportsNoDevice(t *testing.T) {
+ 	}
+ 
+ 	podUID := "pod-uid-777"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-unmapped/mount"
+ 
+ 	writeTestMountInfo(t, dir, volPath, map[string]interface{}{
+@@ -392,9 +387,6 @@ func TestCloudVolumes_FailsWhenProviderReportsNoDevice(t *testing.T) {
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-unmapped-device").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(&pb.Mount{
+ 			Destination: "/mnt/data",
+ 			Source:      volPath,
+@@ -417,6 +409,8 @@ func TestCloudVolumes_SkipsInvalidMountInfoJSON(t *testing.T) {
+ 	defer cleanup()
+ 
+ 	podUID := "pod-uid-777"
++	service.podUID = podUID
++	service.hasCSIVolumes = true
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-badjson/mount"
+ 
+ 	encoded := b64.URLEncoding.EncodeToString([]byte(volPath))
+@@ -425,9 +419,6 @@ func TestCloudVolumes_SkipsInvalidMountInfoJSON(t *testing.T) {
+ 	require.NoError(t, os.WriteFile(filepath.Join(volDir, "mountInfo.json"), []byte("not json"), 0o644))
+ 
+ 	req := newCreateContainerRequest("test-bad-json").
+-		withAnnotations(map[string]string{
+-			"io.kubernetes.cri.sandbox-uid": podUID,
+-		}).
+ 		withMounts(&pb.Mount{
+ 			Destination: "/mnt/badjson",
+ 			Source:      volPath,
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy.go
+index ebc229f3..72f089bd 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy.go
+@@ -36,7 +36,9 @@ var logger = log.New(log.Writer(), "[adaptor/proxy] ", log.LstdFlags|log.Lmsgpre
+ type AgentProxy interface {
+ 	// Start serves the agent socket until ctx ends. volumeDevices maps a cloud
+ 	// volume disk ID to its device path in the pod VM, when the provider knows it.
+-	Start(ctx context.Context, serverURL *url.URL, volumeDevices map[string]string) error
++	// podUID is the UID used to select the disks for this PodVM.
++	// hasCSIVolumes reports whether CreateVM selected any CSI disks.
++	Start(ctx context.Context, serverURL *url.URL, volumeDevices map[string]string, podUID string, hasCSIVolumes bool) error
+ 	Ready() chan struct{}
+ 	Shutdown() error
+ 	CAService() tlsutil.CAService
+@@ -131,7 +133,7 @@ func (p *agentProxy) dial(ctx context.Context, address string) (net.Conn, error)
+ 	return conn, nil
+ }
+ 
+-func (p *agentProxy) Start(ctx context.Context, serverURL *url.URL, volumeDevices map[string]string) error {
++func (p *agentProxy) Start(ctx context.Context, serverURL *url.URL, volumeDevices map[string]string, podUID string, hasCSIVolumes bool) error {
+ 	if err := os.MkdirAll(filepath.Dir(p.socketPath), os.ModePerm); err != nil {
+ 		return fmt.Errorf("failed to create parent directories for socket: %s", p.socketPath)
+ 	}
+@@ -150,7 +152,7 @@ func (p *agentProxy) Start(ctx context.Context, serverURL *url.URL, volumeDevice
+ 		return p.dial(ctx, serverURL.Host)
+ 	}
+ 
+-	proxyService := newProxyService(dialer, p.pauseImage, volumeDevices)
++	proxyService := newProxyService(dialer, p.pauseImage, volumeDevices, podUID, hasCSIVolumes)
+ 	defer func() {
+ 		if err := proxyService.Close(); err != nil {
+ 			logger.Printf("error closing agent proxy connection: %v", err)
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go
+index 027cedc5..5a67ed30 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/proxy_test.go
+@@ -95,7 +95,7 @@ func TestStartStop(t *testing.T) {
+ 	proxyErrCh := make(chan error)
+ 	go func() {
+ 		defer close(proxyErrCh)
+-		if err := proxy.Start(context.Background(), serverURL, nil); err != nil {
++		if err := proxy.Start(context.Background(), serverURL, nil, "", false); err != nil {
+ 			proxyErrCh <- err
+ 		}
+ 	}()
+@@ -269,7 +269,7 @@ func TestStartInvalidSocketPath(t *testing.T) {
+ 		Host:   testUnreachablePort,
+ 	}
+ 
+-	err := proxy.Start(context.Background(), serverURL, nil)
++	err := proxy.Start(context.Background(), serverURL, nil, "", false)
+ 	assert.ErrorContains(t, err, "failed to create parent directories")
+ }
+ 
+@@ -289,7 +289,7 @@ func TestStartConnectionFailure(t *testing.T) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout2Second)
+ 	defer cancel()
+ 
+-	err := proxy.Start(ctx, serverURL, nil)
++	err := proxy.Start(ctx, serverURL, nil, "", false)
+ 	assert.Error(t, err)
+ }
+ 
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
+index d1a8986a..b451b4a9 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
+@@ -23,6 +23,8 @@ type proxyService struct {
+ 	agentproto.Redirector
+ 	pauseImage    string
+ 	volumeDevices map[string]string
++	podUID        string
++	hasCSIVolumes bool
+ }
+ 
+ const (
+@@ -34,7 +36,7 @@ const (
+ 	defaultGPUsAnnotation = "io.katacontainers.config.hypervisor.default_gpus"
+ )
+ 
+-func newProxyService(dialer func(context.Context) (net.Conn, error), pauseImage string, volumeDevices map[string]string) *proxyService {
++func newProxyService(dialer func(context.Context) (net.Conn, error), pauseImage string, volumeDevices map[string]string, podUID string, hasCSIVolumes bool) *proxyService {
+ 
+ 	redirector := agentproto.NewRedirector(dialer)
+ 
+@@ -42,6 +44,8 @@ func newProxyService(dialer func(context.Context) (net.Conn, error), pauseImage
+ 		Redirector:    redirector,
+ 		pauseImage:    pauseImage,
+ 		volumeDevices: volumeDevices,
++		podUID:        podUID,
++		hasCSIVolumes: hasCSIVolumes,
+ 	}
+ }
+ 
+@@ -105,35 +109,19 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 		logger.Printf("Pulling image separately not support on main. It is required to use the nydus-snapshotter, which isn't configured properly here.")
+ 	}
+ 
+-	// Detect cloud volumes by scanning the direct-volumes directory in canonical
+-	// order. The scan order matches GetCSIVolumesForPod (os.ReadDir sorts by
+-	// name), so the LUN index here is consistent with the cloud provider's
+-	// disk attachment order.
++	// Scan only when CreateVM selected CSI disks. Use its Pod UID and the same
++	// directory order to preserve the provider's LUN indices.
+ 	cloudVolumes := make(map[string]util.CloudVolumeAnnotation)
+-	podUID := util.GetPodUID(req.OCI.Annotations)
+ 
+-	dirEntries, dirErr := os.ReadDir(util.KataDirectVolumesDir)
+-	if dirErr == nil {
++	if s.hasCSIVolumes {
+ 		canonicalIdx := 0
+-		for _, entry := range dirEntries {
+-			if !entry.IsDir() {
+-				continue
+-			}
+-			decodedBytes, err := b64.URLEncoding.DecodeString(entry.Name())
+-			if err != nil {
+-				continue
+-			}
+-			decodedPath := string(decodedBytes)
+-
+-			if !strings.Contains(decodedPath, "/volumes/"+util.CSIPluginEscapeQualifiedName+"/") {
+-				continue
+-			}
+-			if podUID != "" && !strings.Contains(decodedPath, "/pods/"+podUID+"/") {
++		for _, path := range util.ReadCSIVolumePaths() {
++			if !path.MatchesPod(s.podUID) {
+ 				continue
+ 			}
++			decodedPath := path.TargetPath
+ 
+-			mountInfoPath := filepath.Join(util.KataDirectVolumesDir, entry.Name(), "mountInfo.json")
+-			data, err := os.ReadFile(mountInfoPath)
++			data, err := os.ReadFile(path.MountInfoPath)
+ 			if err != nil {
+ 				logger.Printf("could not read mountInfo.json for %s: %v", decodedPath, err)
+ 				continue
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/service_test.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/service_test.go
+index 5e8c2fb5..b42dee43 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/service_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/service_test.go
+@@ -132,7 +132,7 @@ func TestNewProxyService(t *testing.T) {
+ 		return nil, nil
+ 	}
+ 
+-	service := newProxyService(dialer, testPauseImage, nil)
++	service := newProxyService(dialer, testPauseImage, nil, "", false)
+ 	assert.NotNil(t, service, "expected non-nil service")
+ 	assert.Equal(t, testPauseImage, service.pauseImage, "expected pause:3.9")
+ }
+@@ -300,7 +300,7 @@ func TestProxyServiceCreateContainer(t *testing.T) {
+ 					return net.Dial(testNetworkTCP, errorAgentListener.Addr().String())
+ 				}
+ 
+-				errorService := newProxyService(errorDialer, "", nil)
++				errorService := newProxyService(errorDialer, "", nil, "", false)
+ 				err = errorService.Connect(context.Background())
+ 				require.NoError(t, err, "failed to connect")
+ 
+@@ -466,7 +466,7 @@ func setupMockAgentAndService(t *testing.T) (*proxyService, func()) {
+ 		return net.Dial(testNetworkTCP, agentListener.Addr().String())
+ 	}
+ 
+-	service := newProxyService(dialer, "", nil)
++	service := newProxyService(dialer, "", nil, "", false)
+ 	err := service.Connect(context.Background())
+ 	require.NoError(t, err)
+ 
+diff --git a/src/cloud-api-adaptor/pkg/util/cloud.go b/src/cloud-api-adaptor/pkg/util/cloud.go
+index 8eff2db5..7c5ead8e 100644
+--- a/src/cloud-api-adaptor/pkg/util/cloud.go
++++ b/src/cloud-api-adaptor/pkg/util/cloud.go
+@@ -179,21 +179,23 @@ type CloudVolumeAnnotation struct {
+ 	FSGroup string `json:"fs_group,omitempty"`
+ }
+ 
+-// GetCSIVolumesForPod scans the shared direct-volumes directory for
+-// mountInfo.json files written by the CSI block driver. Each file
+-// describes a cloud volume that should be attached to the PodVM.
+-// Volumes are filtered by pod UID (from annotations) to prevent
+-// cross-pod volume leakage on multi-tenant nodes.
+-func GetCSIVolumesForPod(annotations map[string]string) []provider.CloudVolume {
+-	var volumes []provider.CloudVolume
++type CSIVolumePath struct {
++	TargetPath    string
++	MountInfoPath string
++}
+ 
+-	podUID := GetPodUID(annotations)
++func (p CSIVolumePath) MatchesPod(podUID string) bool {
++	return podUID != "" && strings.Contains(p.TargetPath, "/pods/"+podUID+"/")
++}
+ 
++// ReadCSIVolumePaths lists the CSI entries in direct-volumes directory order.
++func ReadCSIVolumePaths() []CSIVolumePath {
+ 	entries, err := os.ReadDir(KataDirectVolumesDir)
+ 	if err != nil {
+ 		return nil
+ 	}
+ 
++	var paths []CSIVolumePath
+ 	for _, entry := range entries {
+ 		if !entry.IsDir() {
+ 			continue
+@@ -209,19 +211,30 @@ func GetCSIVolumesForPod(annotations map[string]string) []provider.CloudVolume {
+ 			continue
+ 		}
+ 
+-		if podUID != "" && !strings.Contains(decodedStr, "/pods/"+podUID+"/") {
++		paths = append(paths, CSIVolumePath{
++			TargetPath:    decodedStr,
++			MountInfoPath: filepath.Join(KataDirectVolumesDir, entry.Name(), "mountInfo.json"),
++		})
++	}
++	return paths
++}
++
++// GetCSIVolumesForPod reads the volumes that should be attached to the PodVM.
++func GetCSIVolumesForPod(paths []CSIVolumePath, podUID string) []provider.CloudVolume {
++	var volumes []provider.CloudVolume
++	for _, path := range paths {
++		if !path.MatchesPod(podUID) {
+ 			continue
+ 		}
+ 
+-		mountInfoPath := filepath.Join(KataDirectVolumesDir, entry.Name(), "mountInfo.json")
+-		data, err := os.ReadFile(mountInfoPath)
++		data, err := os.ReadFile(path.MountInfoPath)
+ 		if err != nil {
+ 			continue
+ 		}
+ 
+ 		var info mountInfoJSON
+ 		if err := json.Unmarshal(data, &info); err != nil {
+-			logger.Printf("WARNING: invalid mountInfo.json in %s: %v", entry.Name(), err)
++			logger.Printf("WARNING: invalid mountInfo.json at %s: %v", path.MountInfoPath, err)
+ 			continue
+ 		}
+ 
+@@ -233,7 +246,7 @@ func GetCSIVolumesForPod(annotations map[string]string) []provider.CloudVolume {
+ 		}
+ 
+ 		if volPath == "" {
+-			logger.Printf("WARNING: no disk ID in mountInfo.json for %s", decodedStr)
++			logger.Printf("WARNING: no disk ID in mountInfo.json for %s", path.TargetPath)
+ 			continue
+ 		}
+ 
+diff --git a/src/cloud-api-adaptor/pkg/util/cloud_csi_test.go b/src/cloud-api-adaptor/pkg/util/cloud_csi_test.go
+index b7e0617a..026cfe83 100644
+--- a/src/cloud-api-adaptor/pkg/util/cloud_csi_test.go
++++ b/src/cloud-api-adaptor/pkg/util/cloud_csi_test.go
+@@ -39,7 +39,7 @@ func writeMountInfo(t *testing.T, dir, volumePath string, info map[string]interf
+ 
+ func TestGetCSIVolumesForPod_EmptyDirectory(t *testing.T) {
+ 	setupDirectVolumesDir(t)
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	assert.Nil(t, volumes)
+ }
+ 
+@@ -48,7 +48,7 @@ func TestGetCSIVolumesForPod_NonExistentDirectory(t *testing.T) {
+ 	KataDirectVolumesDir = "/nonexistent/path"
+ 	defer func() { KataDirectVolumesDir = origDir }()
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	assert.Nil(t, volumes)
+ }
+ 
+@@ -61,7 +61,7 @@ func TestGetCSIVolumesForPod_SingleVolume(t *testing.T) {
+ 		"fstype": "ext4",
+ 	})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	require.Len(t, volumes, 1)
+ 	assert.Equal(t, "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Compute/disks/csi-vol-pvc-abc", volumes[0].DiskID)
+ }
+@@ -78,7 +78,7 @@ func TestGetCSIVolumesForPod_CloudVolumePathTakesPrecedence(t *testing.T) {
+ 		},
+ 	})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	require.Len(t, volumes, 1)
+ 	assert.Equal(t, "/subscriptions/sub1/disks/preferred-disk", volumes[0].DiskID)
+ }
+@@ -113,7 +113,7 @@ func TestGetCSIVolumesForPod_PodUIDFiltering(t *testing.T) {
+ 				"/var/lib/kubelet/pods/pod-uid-AAA/volumes/kubernetes.io~csi/pvc-3/mount",
+ 				map[string]interface{}{"device": "disk-C", "fstype": "ext4"})
+ 
+-			volumes := GetCSIVolumesForPod(tt.annotations)
++			volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), GetPodUID(tt.annotations))
+ 			require.Len(t, volumes, 2)
+ 
+ 			diskIDs := []string{volumes[0].DiskID, volumes[1].DiskID}
+@@ -124,7 +124,7 @@ func TestGetCSIVolumesForPod_PodUIDFiltering(t *testing.T) {
+ 	}
+ }
+ 
+-func TestGetCSIVolumesForPod_EmptyPodUIDReturnsAll(t *testing.T) {
++func TestGetCSIVolumesForPod_EmptyPodUIDSelectsNothing(t *testing.T) {
+ 	dir := setupDirectVolumesDir(t)
+ 
+ 	writeMountInfo(t, dir,
+@@ -135,8 +135,8 @@ func TestGetCSIVolumesForPod_EmptyPodUIDReturnsAll(t *testing.T) {
+ 		"/var/lib/kubelet/pods/pod-uid-BBB/volumes/kubernetes.io~csi/pvc-2/mount",
+ 		map[string]interface{}{"device": "disk-B", "fstype": "ext4"})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
+-	assert.Len(t, volumes, 2)
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "")
++	assert.Empty(t, volumes)
+ }
+ 
+ func TestGetCSIVolumesForPod_SkipsNonCSIVolumes(t *testing.T) {
+@@ -150,7 +150,7 @@ func TestGetCSIVolumesForPod_SkipsNonCSIVolumes(t *testing.T) {
+ 		"/var/lib/kubelet/pods/pod-uid-123/volumes/kubernetes.io~configmap/config/mount",
+ 		map[string]interface{}{"device": "configmap-device", "fstype": "ext4"})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	require.Len(t, volumes, 1)
+ 	assert.Equal(t, "csi-disk", volumes[0].DiskID)
+ }
+@@ -162,7 +162,7 @@ func TestGetCSIVolumesForPod_SkipsMissingDiskID(t *testing.T) {
+ 		"/var/lib/kubelet/pods/pod-uid-123/volumes/kubernetes.io~csi/pvc-no-disk/mount",
+ 		map[string]interface{}{"fstype": "ext4"})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	assert.Empty(t, volumes)
+ }
+ 
+@@ -174,7 +174,7 @@ func TestGetCSIVolumesForPod_SkipsInvalidJSON(t *testing.T) {
+ 	require.NoError(t, os.MkdirAll(volDir, 0o755))
+ 	require.NoError(t, os.WriteFile(filepath.Join(volDir, "mountInfo.json"), []byte("{invalid json"), 0o644))
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	assert.Empty(t, volumes)
+ }
+ 
+@@ -187,7 +187,7 @@ func TestGetCSIVolumesForPod_SkipsNonBase64Directories(t *testing.T) {
+ 		"/var/lib/kubelet/pods/pod-uid-123/volumes/kubernetes.io~csi/pvc-ok/mount",
+ 		map[string]interface{}{"device": "good-disk", "fstype": "ext4"})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	require.Len(t, volumes, 1)
+ 	assert.Equal(t, "good-disk", volumes[0].DiskID)
+ }
+@@ -199,7 +199,7 @@ func TestGetCSIVolumesForPod_SkipsRegularFiles(t *testing.T) {
+ 	encoded := b64.URLEncoding.EncodeToString([]byte(volPath))
+ 	require.NoError(t, os.WriteFile(filepath.Join(dir, encoded), []byte("not a dir"), 0o644))
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	assert.Empty(t, volumes)
+ }
+ 
+@@ -219,7 +219,7 @@ func TestGetCSIVolumesForPod_MultipleVolumesCanonicalOrder(t *testing.T) {
+ 		})
+ 	}
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	require.Len(t, volumes, 3)
+ 
+ 	for i := 0; i < len(volumes)-1; i++ {
+@@ -235,7 +235,7 @@ func TestGetCSIVolumesForPod_ReturnType(t *testing.T) {
+ 		"/var/lib/kubelet/pods/pod-uid-123/volumes/kubernetes.io~csi/pvc-test/mount",
+ 		map[string]interface{}{"device": "test-disk", "fstype": "ext4"})
+ 
+-	volumes := GetCSIVolumesForPod(map[string]string{})
++	volumes := GetCSIVolumesForPod(ReadCSIVolumePaths(), "pod-uid-123")
+ 	require.Len(t, volumes, 1)
+ 	assert.IsType(t, provider.CloudVolume{}, volumes[0])
+ }
