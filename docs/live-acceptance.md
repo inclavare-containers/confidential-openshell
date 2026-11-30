@@ -252,4 +252,4 @@ A result ledger should identify the release digest, CR UID, before/after
 attempts, role VM IDs, PVC/PV/disk IDs, LUKS UUIDs, marker/task hashes, KBS
 allow/deny results and cleanup readbacks. Mark unperformed tests as unverified.
 For deployment-level retirement, continue with
-[owned-resource cleanup](operations.md#retire-owned-resources).
+[owned-resource cleanup](operations.md#retire-a-deployment).

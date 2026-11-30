@@ -34,13 +34,13 @@ The private management key stays on T.
 
 The registrar verifies every reference by querying BuiltIn RVPS. It accepts
 public image/platform digests; current initdata authorization comes from
-[the trusted binding renderer](render-kbs-policy.py), whose checked-in
+[the trusted binding renderer](../openshell/libexec/openshell-confidential/render-kbs-policy.py), whose checked-in
 templates deny release until rendered. Registration does not enroll arbitrary
 measurements observed in a new guest.
 
 ## ACK Peer Pods
 
-The [ECS platform map](ecs-tdx-platform.references.json) pins MRTD and the first
+The [ECS platform map](../openshell/share/openshell-confidential/ecs-tdx-platform.references.json) pins MRTD and the first
 three static RTMR0 event digests for the supported ECS firmware profile. RTMR0
 also measures per-VM ACPI configuration, so its complete value is not a portable
 firmware reference. The image verifier derives RTMR1 as
@@ -57,7 +57,7 @@ appraisal. No new quote enrolls an observed RTMR0. This split follows the
 firmware-code and dynamic-configuration distinction in
 [Intel’s TDVF design guide][intels-tdvf-design-guide], sections 8.1 and 8.3.
 
-[The CPU policy](../policy/tdx-podvm.rego) requires the exact UKI Authenticode
+[The CPU policy](../openshell/share/openshell-confidential/tdx-podvm.rego) requires the exact UKI Authenticode
 measurement, ordered systemd section events, Linux's independently derived
 LoadOptions and combined initrd events, full RTMR2, and the approved ECS MRTD,
 static RTMR0 prefix and event layout, and derived RTMR1 profile. The UKI's
@@ -72,7 +72,7 @@ Set `OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS=kata-qemu-tdx` on T for reference
 registration and for the driver's policy renderer. Provide
 `KATA_GUEST_REFERENCES` from the
 [trusted boot reference procedure][trusted-boot-reference-procedure]. The
-[native CPU policy](../policy/tdx-kata.rego) checks TDVF MRTD, the UKI's RTMR1/2
+[native CPU policy](../openshell/share/openshell-confidential/tdx-kata.rego) checks TDVF MRTD, the UKI's RTMR1/2
 and the exact role initdata SHA-384 in MRCONFIGID. Of the 16 RTMR0 events it
 pins the static digests. Slot 0 identifies the TD HOB by type and description;
 like the dynamic ACPI and handoff inputs, its layout is supplied by the VMM and
@@ -81,7 +81,7 @@ the quoted registers.
 
 ## Release to the current role
 
-[The KBS policy](../policy/kbs-sealed.rego) consumes upstream's native
+[The KBS policy](../openshell/share/openshell-confidential/kbs-sealed.rego) consumes upstream's native
 `plugin="resource"` and three-element resource-path array. It checks the signed
 EAR vector, non-debug TDX status, canonical initdata and the exact current
 per-role resource binding; workspace keys require the workload role. KBS trusts
@@ -92,7 +92,7 @@ separate AS signing, KBS TLS and registry TLS material.
 
 Follow the [deployment runbook](../../docs/deployment.md) for installation and
 recovery; see the
-[backup set and recovery limits](../../docs/operations.md#recovery-limits).
+[backup set and recovery limits](../../docs/operations.md#recovery).
 Policy-denial tests must identify the actual `PolicyDeny` error; an unrelated
 HTTP 500 is a failed test. Runtime credentials and state belong outside this
 checkout.
