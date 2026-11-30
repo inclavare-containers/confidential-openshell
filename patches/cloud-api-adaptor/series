@@ -9,3 +9,4 @@ provider/0002-alibabacloud-retry-initializing-delete.patch
 provider/0003-alibabacloud-compress-userdata.patch
 provider/0004-alibabacloud-attach-retained-disks.patch
 provider/0005-alibabacloud-report-volume-devices.patch
+confidential-volume/0001-prepare-measured-workspace.patch
