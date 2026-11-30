@@ -1,0 +1,95 @@
+From 1c1db4784e725fd2d63d741b29cf37c3a015c6a4 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:41:34 +0800
+Subject: [PATCH] node: check volume ownership before unpublishing
+
+Use the upstream cloud-volume-id field to verify ownership. Clean target paths before encoding their metadata keys so equivalent paths share the same record.
+
+Upstream-Status: Pending
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/node_publish_target_test.go | 23 +++++++++++++++++++++++
+ pkg/driver/nodeserver.go               | 19 ++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/driver/node_publish_target_test.go b/pkg/driver/node_publish_target_test.go
+index 86a296a1..cd3c00c8 100644
+--- a/pkg/driver/node_publish_target_test.go
++++ b/pkg/driver/node_publish_target_test.go
+@@ -98,3 +98,26 @@ func TestNodePublishVolumeRejectsIncompatibleRepublish(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestNodeUnpublishVolumeChecksTargetOwner(t *testing.T) {
++	node, published, infoPath := publishTestTarget(t)
++	req := &csi.NodeUnpublishVolumeRequest{VolumeId: "pvc-other", TargetPath: published.TargetPath + "/"}
++	if _, err := node.NodeUnpublishVolume(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
++		t.Fatalf("wrong owner returned %v, want FailedPrecondition", err)
++	}
++	for _, path := range []string{infoPath, req.TargetPath} {
++		if _, err := os.Stat(path); err != nil {
++			t.Fatalf("wrong owner changed %s: %v", path, err)
++		}
++	}
++
++	req.VolumeId = published.VolumeId
++	if _, err := node.NodeUnpublishVolume(t.Context(), req); err != nil {
++		t.Fatal(err)
++	}
++	for _, path := range []string{infoPath, req.TargetPath} {
++		if _, err := os.Stat(path); !os.IsNotExist(err) {
++			t.Fatalf("unpublish left %s: %v", path, err)
++		}
++	}
++}
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index 438619b5..a51ea829 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -203,6 +203,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	if targetPath == "" {
+ 		return nil, status.Error(codes.InvalidArgument, "Target path missing")
+ 	}
++	targetPath = filepath.Clean(targetPath)
+ 	if req.GetVolumeCapability() == nil {
+ 		return nil, status.Error(codes.InvalidArgument, "Volume capability missing")
+ 	}
+@@ -297,12 +298,28 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ }
+ 
+ func (ns *nodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
++	volumeID := req.GetVolumeId()
++	if volumeID == "" {
++		return nil, status.Error(codes.InvalidArgument, "Volume ID missing")
++	}
+ 	targetPath := req.GetTargetPath()
+ 	if targetPath == "" {
+ 		return nil, status.Error(codes.InvalidArgument, "Target path missing")
+ 	}
++	targetPath = filepath.Clean(targetPath)
++
++	ns.mu.Lock()
++	defer ns.mu.Unlock()
+ 
+ 	volumeDir := filepath.Join(getKataDirectVolumeRootPath(), b64.URLEncoding.EncodeToString([]byte(targetPath)))
++	if info, err := readMountInfo(filepath.Join(volumeDir, mountInfoFileName)); err == nil {
++		if owner := info.Metadata["cloud-volume-id"]; owner != volumeID {
++			return nil, status.Errorf(codes.FailedPrecondition, "target %s belongs to volume %s", targetPath, owner)
++		}
++	} else if !os.IsNotExist(err) {
++		return nil, status.Errorf(codes.Internal, "failed to read existing mountInfo.json: %v", err)
++	}
++
+ 	if err := os.RemoveAll(volumeDir); err != nil {
+ 		nsLogger.Printf("WARNING: failed to remove kata direct volume dir %s: %v", volumeDir, err)
+ 	}
+@@ -311,7 +328,7 @@ func (ns *nodeServer) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpubl
+ 		nsLogger.Printf("WARNING: failed to remove target path %s: %v", targetPath, err)
+ 	}
+ 
+-	nsLogger.Printf("NodeUnpublishVolume: %s unpublished", req.GetVolumeId())
++	nsLogger.Printf("NodeUnpublishVolume: %s unpublished", volumeID)
+ 	return &csi.NodeUnpublishVolumeResponse{}, nil
+ }
+ 
