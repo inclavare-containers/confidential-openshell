@@ -1,0 +1,29 @@
+# Use an unused, zero-filled block device. Replace the example capacity,
+# disk by-id basename, and kubernetes.io/hostname label value before applying.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: openshell-local
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: Immediate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: openshell-workspace-1
+spec:
+  storageClassName: openshell-local
+  capacity:
+    storage: 2Gi # WORKSPACE_CAPACITY
+  accessModes: [ReadWriteOnce]
+  volumeMode: Block
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /dev/disk/by-id/WORKSPACE_DISK_BY_ID
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [WORKSPACE_NODE]

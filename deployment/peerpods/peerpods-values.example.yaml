@@ -1,10 +1,10 @@
-# Replace uppercase settings in a private copy before installing.
+# Values for the upstream PeerPods chart 0.6.0. Replace the placeholders before installing.
 provider: alibabacloud
 secrets:
   mode: reference
-  existingSecretName: ""
 image:
-  name: PRIVATE_REGISTRY/openshell/cloud-api-adaptor
+  # Use the published patched CAA repository and digest. The chart joins name and tag with a colon.
+  name: CAA_IMAGE_REPOSITORY
   tag: "locked@sha256:PATCHED_CAA_IMAGE_SHA256"
 daemonset:
   podLabels:
@@ -15,48 +15,41 @@ daemonset:
 alibabacloud:
   rrsa:
     enable: true
-    roleArn: CAA_RAM_ROLE_ARN
 providerConfigs:
   alibabacloud:
     ALIBABA_CLOUD_ROLE_ARN: CAA_RAM_ROLE_ARN
     ALIBABA_CLOUD_OIDC_PROVIDER_ARN: ACK_OIDC_PROVIDER_ARN
     ALIBABA_CLOUD_OIDC_TOKEN_FILE: /var/run/secrets/ack.alibabacloud.com/rrsa-tokens/token
     IMAGEID: APPROVED_PODVM_IMAGE_ID
+    # Encode the default deny initdata also used as the driver's base:
+    # gzip -nc guest-initdata-base.toml | base64 -w0
     INITDATA: GZIP_BASE64_DENY_ONLY_INITDATA
     PODVM_INSTANCE_TYPE: ecs.g9i.xlarge
-    PAUSE_IMAGE: PRIVATE_REGISTRY/openshell/mirror/pause@sha256:PAUSE_IMAGE_SHA256
+    PAUSE_IMAGE: registry.k8s.io/pause@sha256:8d4106c88ec0bd28001e34c975d65175d994072d65341f62a8ab0754b0fafe10
     REGION: REGION
     VSWITCH_ID: PODVM_VSWITCH_ID
     SECURITY_GROUP_IDS: PODVM_SECURITY_GROUP_ID
-    SYSTEM_DISK_SIZE: "40"
-    TUNNEL_TYPE: vxlan
-    USE_PUBLIC_IP: "false"
     TAGS: "ClusterId=ACK_CLUSTER_ID,caa-csi-driver=caa-csi-block-driver"
 resourceCtrl:
-  enabled: true
   podLabels:
     pod-identity.alibabacloud.com/injection: "on"
   serviceAccount:
     annotations:
       pod-identity.alibabacloud.com/role-name: CAA_RAM_ROLE_NAME
   image:
-    repository: PRIVATE_REGISTRY/openshell/peerpod-ctrl
+    repository: PEERPOD_CONTROLLER_IMAGE_REPOSITORY
     tag: "locked@sha256:PATCHED_PEERPOD_CONTROLLER_IMAGE_SHA256"
 webhook:
-  enabled: true
-  replicas: 1
   image:
-    repository: PRIVATE_REGISTRY/openshell/mirror/peerpod_webhook
-    tag: "locked@sha256:WEBHOOK_IMAGE_SHA256"
+    tag: "locked@sha256:d65da3d830df15a0372dce00e83cc361c4036dd6aa016cb066965d9f530daa69"
 kata-deploy:
   deploymentMode: daemonset
   nodeSelector:
     node.kubernetes.io/worker: ""
   image:
-    reference: PRIVATE_REGISTRY/openshell/mirror/kata_deploy@sha256:KATA_DEPLOY_IMAGE_SHA256
+    reference: quay.io/kata-containers/kata-deploy@sha256:5cfdfd2de450eb9df56f6762546e8304771c8fa304ff6b447cf0a8df68d1440f
   kubectlImage:
-    reference: PRIVATE_REGISTRY/openshell/mirror/kata_kubectl@sha256:KATA_KUBECTL_IMAGE_SHA256
-    tag: ""
+    reference: quay.io/kata-containers/kubectl@sha256:135dbdadb36c2c414fa86049bb2fd7ce149257a1d35771cd120203c3ea9803dc
   shims:
     remote:
       containerd:
@@ -69,4 +62,4 @@ kata-deploy:
   containerd:
     userDropIn: |
       [plugins."io.containerd.cri.v1.images".pinned_images]
-      sandbox = "PRIVATE_REGISTRY/openshell/mirror/pause@sha256:PAUSE_IMAGE_SHA256"
+      sandbox = "registry.k8s.io/pause@sha256:8d4106c88ec0bd28001e34c975d65175d994072d65341f62a8ab0754b0fafe10"

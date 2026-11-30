@@ -1,6 +1,8 @@
 deploymentMode: daemonset
 image:
   reference: quay.io/kata-containers/kata-deploy@sha256:5cfdfd2de450eb9df56f6762546e8304771c8fa304ff6b447cf0a8df68d1440f
+kubectlImage:
+  reference: quay.io/kata-containers/kubectl@sha256:135dbdadb36c2c414fa86049bb2fd7ce149257a1d35771cd120203c3ea9803dc
 snapshotter:
   setup: [nydus]
 defaultShim:
