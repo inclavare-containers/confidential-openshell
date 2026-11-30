@@ -6,6 +6,7 @@
 //! measured initdata; fields in the binding record are not attestation claims.
 
 use crate::ConfidentialBackend;
+use crate::guest_egress::Targets;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use fs2::FileExt;
 use ring::{
@@ -175,12 +176,23 @@ pub struct PendingDelete {
     pub(super) bootstrap_identities: Vec<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ActiveAttempt {
     sandbox_id: String,
     sandbox_cr_uid: String,
     generation: String,
     attempt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_egress_targets: Option<Targets>,
+}
+
+impl ActiveAttempt {
+    fn matches(&self, sandbox_id: &str, uid: &str, generation: &str, attempt: &str) -> bool {
+        self.sandbox_id == sandbox_id
+            && self.sandbox_cr_uid == uid
+            && self.generation == generation
+            && self.attempt == attempt
+    }
 }
 
 pub struct BootstrapStore {
@@ -390,14 +402,12 @@ impl BootstrapStore {
                 sandbox_cr_uid: uid.into(),
                 generation: generation.into(),
                 attempt: attempt.into(),
+                guest_egress_targets: None,
             };
-            let path = self
-                .state
-                .join("active-attempts")
-                .join(format!("{}.json", workspace_hash(namespace, uid)));
+            let path = self.active_attempt_path(namespace, uid);
             if path.try_exists()? {
                 let previous: ActiveAttempt = serde_json::from_slice(&read_private(&path)?)?;
-                if previous == record {
+                if previous.matches(sandbox_id, uid, generation, attempt) {
                     return Ok(());
                 }
                 if previous.sandbox_id != sandbox_id
@@ -420,6 +430,56 @@ impl BootstrapStore {
             }
             atomic_replace(&path, &serde_json::to_vec(&record)?)
         })
+    }
+
+    fn active_attempt_path(&self, namespace: &str, uid: &str) -> PathBuf {
+        self.state
+            .join("active-attempts")
+            .join(format!("{}.json", workspace_hash(namespace, uid)))
+    }
+
+    pub(super) fn record_guest_egress_targets(
+        &self,
+        sandbox_id: &str,
+        namespace: &str,
+        uid: &str,
+        generation: &str,
+        attempt: &str,
+        targets: Targets,
+    ) -> Result<()> {
+        self.with_lock(|| {
+            let path = self.active_attempt_path(namespace, uid);
+            let mut record: ActiveAttempt = serde_json::from_slice(&read_private(&path)?)?;
+            if !record.matches(sandbox_id, uid, generation, attempt) {
+                return Err(StoreError::Conflict);
+            }
+            record.guest_egress_targets = Some(targets);
+            atomic_replace(&path, &serde_json::to_vec(&record)?)
+        })
+    }
+
+    pub(super) fn load_guest_egress_targets(
+        &self,
+        sandbox_id: &str,
+        namespace: &str,
+        uid: &str,
+        generation: &str,
+        attempt: &str,
+    ) -> Result<Option<Targets>> {
+        let path = self.active_attempt_path(namespace, uid);
+        let bytes = match read_private(&path) {
+            Ok(bytes) => bytes,
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let record: ActiveAttempt = serde_json::from_slice(&bytes)?;
+        if record.matches(sandbox_id, uid, generation, attempt) {
+            Ok(record.guest_egress_targets)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Locate authorizations from T, even when Kubernetes is unreachable or

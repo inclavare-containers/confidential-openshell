@@ -3619,6 +3619,21 @@ impl KubernetesComputeDriver {
         let policies = Api::<NetworkPolicy>::namespaced(self.client.clone(), namespace);
         guest_egress::ensure_policy(&policies, namespace, sandbox_id, owner, &egress_targets)
             .await?;
+        self.confidential
+            .store
+            .record_guest_egress_targets(
+                sandbox_id,
+                namespace,
+                cr_uid,
+                generation,
+                bootstrap_attempt,
+                egress_targets,
+            )
+            .map_err(|error| {
+                KubernetesDriverError::Precondition(format!(
+                    "record trusted guest egress targets: {error}"
+                ))
+            })?;
         let services = Api::<Service>::namespaced(self.client.clone(), namespace);
         let service_ip: std::net::IpAddr = services
             .get(names.control_service(KubernetesControlConnection::RuntimeInitiated))
@@ -5497,6 +5512,17 @@ impl KubernetesComputeDriver {
                         continue;
                     }
                 }
+                if let Err(error) = self
+                    .reconcile_guest_egress(
+                        &policies,
+                        &object,
+                        &sandbox_id,
+                        &lookup_api.resource.api_version,
+                    )
+                    .await
+                {
+                    warn!(sandbox_id, %error, "could not ensure guest egress policy; reconciliation will retry");
+                }
             }
             if sandbox_runtime_bootstrap_in_progress(&object) {
                 if sandbox_runtime_control_availability(
@@ -6146,6 +6172,42 @@ impl KubernetesComputeDriver {
             return Ok(());
         };
         validate_pod_metadata(template, &self.config)
+    }
+
+    async fn reconcile_guest_egress(
+        &self,
+        policies: &Api<NetworkPolicy>,
+        object: &DynamicObject,
+        sandbox_id: &str,
+        api_version: &str,
+    ) -> Result<(), KubernetesDriverError> {
+        let (Some(namespace), Some(name), Some(uid), Some(generation), Some(attempt)) = (
+            object.metadata.namespace.as_deref(),
+            object.metadata.name.as_deref(),
+            object.metadata.uid.as_deref(),
+            sandbox_runtime_generation(object),
+            object
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(ANNOTATION_CONFIDENTIAL_BOOTSTRAP_ATTEMPT)),
+        ) else {
+            return Ok(());
+        };
+        let targets = self
+            .confidential
+            .store
+            .load_guest_egress_targets(sandbox_id, namespace, uid, generation, attempt)
+            .map_err(|error| {
+                KubernetesDriverError::Message(format!(
+                    "load trusted guest egress targets: {error}"
+                ))
+            })?;
+        if let Some(targets) = targets {
+            let owner = sandbox_runtime_sandbox_owner_reference(name, uid, api_version, false);
+            guest_egress::ensure_policy(policies, namespace, sandbox_id, owner, &targets).await?;
+        }
+        Ok(())
     }
 
     /// Create or validate this sandbox's control egress policy and return the
