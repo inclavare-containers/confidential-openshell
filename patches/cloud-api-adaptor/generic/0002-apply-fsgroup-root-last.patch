@@ -1,0 +1,80 @@
+From fe11565f5cb1da38342d64814e986d5d977e7808 Mon Sep 17 00:00:00 2001
+From: Dominic Evans <dominic.evans@uk.ibm.com>
+Date: Thu, 26 Nov 2026 11:32:37 +0000
+Subject: [PATCH] csi: apply the fsGroup to the volume root last
+Upstream-PR: https://github.com/confidential-containers/cloud-api-adaptor/pull/3491
+Upstream-Commit: fe11565f5cb1da38342d64814e986d5d977e7808
+
+The walk changed the volume root first. If a later chown or chmod
+failed, the root already had the group, so the next container skipped
+the files that were left.
+
+Change the root after everything under it, as kubelet does.
+
+Signed-off-by: Dominic Evans <dominic.evans@uk.ibm.com>
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../pkg/forwarder/interceptor/interceptor.go  | 39 +++++++++++++------
+ 1 file changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+index 693d3b5f..bdd9ef55 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+@@ -317,26 +317,41 @@ func setVolumeOwnership(root string, gid uint32) error {
+ 		return nil
+ 	}
+ 
+-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
++	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		if path == root {
++			return nil
++		}
+ 		info, err := d.Info()
+ 		if err != nil {
+ 			return err
+ 		}
+-		if err := os.Lchown(path, -1, int(gid)); err != nil {
+-			return err
+-		}
+-		if info.Mode()&os.ModeSymlink != 0 {
+-			return nil
+-		}
+-		mode := fsGroupFileMode
+-		if info.IsDir() {
+-			mode = fsGroupDirMode
+-		}
+-		return os.Chmod(path, info.Mode()|mode)
++		return setFileOwnership(path, info, gid)
+ 	})
++	if err != nil {
++		return err
++	}
++	// root goes last, so a walk that failed part way is repeated by the next
++	// container rather than passing the check above
++	return setFileOwnership(root, info, gid)
++}
++
++// setFileOwnership gives one file or directory the group and the fsGroup mode
++// bits. A symlink only gets the group, as chmod would follow it.
++func setFileOwnership(path string, info fs.FileInfo, gid uint32) error {
++	if err := os.Lchown(path, -1, int(gid)); err != nil {
++		return err
++	}
++	if info.Mode()&os.ModeSymlink != 0 {
++		return nil
++	}
++	mode := fsGroupFileMode
++	if info.IsDir() {
++		mode = fsGroupDirMode
++	}
++	return os.Chmod(path, info.Mode()|mode)
+ }
+ 
+ // hasVolumeOwnership reports whether a volume root already has the fsGroup
+-- 
+2.43.7
+

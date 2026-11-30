@@ -1,0 +1,431 @@
+From d6ec470c5fee81ccb6c79a500b05925385025f90 Mon Sep 17 00:00:00 2001
+From: Dominic Evans <dominic.evans@uk.ibm.com>
+Date: Mon, 19 Oct 2026 18:43:39 +0100
+Subject: [PATCH] csi: apply the pod fsGroup to cloud volumes
+Upstream-PR: https://github.com/confidential-containers/cloud-api-adaptor/pull/3491
+Upstream-Commit: d6ec470c5fee81ccb6c79a500b05925385025f90
+
+A pod's fsGroup had no effect on its cloud volumes, because the proxy
+never passed it to the forwarder.
+
+Pass it from mountInfo.json and apply it in the pod VM as kubelet does
+for OnRootMismatch: if the volume root lacks the group, set the group
+and group permissions on everything under it. Read-only mounts are
+skipped. The value comes from the host, so only a group the container
+process already runs with is accepted.
+
+Signed-off-by: Dominic Evans <dominic.evans@uk.ibm.com>
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../pkg/adaptor/proxy/cloud_volumes_test.go   |   2 +
+ .../pkg/adaptor/proxy/service.go              |   7 +
+ .../pkg/forwarder/interceptor/interceptor.go  | 108 ++++++++++++--
+ .../forwarder/interceptor/interceptor_test.go | 132 ++++++++++++++++++
+ src/cloud-api-adaptor/test/e2e/csi_test.go    |  40 ++++++
+ 5 files changed, 280 insertions(+), 9 deletions(-)
+
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
+index fdc2b95e..189ce09a 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
+@@ -53,6 +53,7 @@ func TestCloudVolumes_SingleVolumeAnnotation(t *testing.T) {
+ 		"fstype": "ext4",
+ 		"metadata": map[string]interface{}{
+ 			"cloud-volume-path": "/subscriptions/sub/disks/csi-vol-pvc-test",
++			"fsGroup":           "2000",
+ 		},
+ 	})
+ 
+@@ -82,6 +83,7 @@ func TestCloudVolumes_SingleVolumeAnnotation(t *testing.T) {
+ 	assert.Equal(t, "0", cloudVolumes["vol-0"]["lun"])
+ 	assert.Equal(t, "/dev/disk/by-id/virtio-0757-9c534b6c-b446-4", cloudVolumes["vol-0"]["device"])
+ 	assert.Equal(t, "/subscriptions/sub/disks/csi-vol-pvc-test", cloudVolumes["vol-0"]["disk_id"])
++	assert.Equal(t, "2000", cloudVolumes["vol-0"]["fs_group"])
+ }
+ 
+ func TestCloudVolumes_MultipleVolumes(t *testing.T) {
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
+index cd146e9d..d1a8986a 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
+@@ -145,10 +145,16 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 			}
+ 
+ 			diskID := ""
++			fsGroup := ""
+ 			if md, ok := mountInfo["metadata"].(map[string]interface{}); ok {
+ 				if cp, ok := md["cloud-volume-path"].(string); ok && cp != "" {
+ 					diskID = cp
+ 				}
++				// set by the CSI driver from the pod's fsGroup, under the key
++				// kata-runtime direct-volume uses
++				if fg, ok := md["fsGroup"].(string); ok {
++					fsGroup = fg
++				}
+ 			}
+ 			if diskID == "" {
+ 				if d, ok := mountInfo["device"].(string); ok {
+@@ -196,6 +202,7 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 				LUN:        fmt.Sprintf("%d", canonicalIdx),
+ 				Device:     device,
+ 				DiskID:     diskID,
++				FSGroup:    fsGroup,
+ 			}
+ 			logger.Printf("Detected cloud volume %s -> %s (lun=%d, disk=%s, fs=%s)", volKey, mountDest, canonicalIdx, diskID, fsType)
+ 			canonicalIdx++
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+index 777d4fe6..693d3b5f 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+@@ -7,11 +7,13 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"io/fs"
+ 	"log"
+ 	"net"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"slices"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -175,6 +177,15 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 				return nil, fmt.Errorf("cloud volume %s has invalid lun %q: %w", volName, lunStr, err)
+ 			}
+ 
++			var fsGroup *uint32
++			if volInfo.FSGroup != "" {
++				gid, err := checkFSGroup(volInfo.FSGroup, req.OCI.Process)
++				if err != nil {
++					return nil, fmt.Errorf("cloud volume %s: %w", volName, err)
++				}
++				fsGroup = &gid
++			}
++
+ 			var device string
+ 			if volInfo.Device != "" {
+ 				device, err = findDataDiskByPath(ctx, volInfo.Device)
+@@ -200,15 +211,11 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 			}
+ 			i.cloudMountPaths = append(i.cloudMountPaths, hostMountPoint)
+ 
+-			if fsGroupStr := volInfo.FSGroup; fsGroupStr != "" {
+-				if gid, err := strconv.Atoi(fsGroupStr); err == nil {
+-					logger.Printf("cloud volume %s: applying fsGroup %d to %s", volName, gid, hostMountPoint)
+-					if err := os.Chown(hostMountPoint, -1, gid); err != nil {
+-						logger.Printf("WARNING: failed to chown %s to gid %d: %v", hostMountPoint, gid, err)
+-					}
+-					if err := os.Chmod(hostMountPoint, 0o2775); err != nil {
+-						logger.Printf("WARNING: failed to chmod %s: %v", hostMountPoint, err)
+-					}
++			// kubelet skips fsGroup for read-only volumes
++			if fsGroup != nil && !mountReadOnly(req.OCI.Mounts, mountPoint) {
++				logger.Printf("cloud volume %s: applying fsGroup %d to %s", volName, *fsGroup, hostMountPoint)
++				if err := setVolumeOwnership(hostMountPoint, *fsGroup); err != nil {
++					return nil, fmt.Errorf("applying fsGroup %d to cloud volume %s: %w", *fsGroup, volName, err)
+ 				}
+ 			}
+ 
+@@ -259,6 +266,89 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 	return res, err
+ }
+ 
++// checkFSGroup parses the fs_group of a cloud volume and checks that the
++// container process runs with that group. The annotation comes from the
++// untrusted host, so an unchecked value could make the volume writable by
++// any group in the PodVM.
++func checkFSGroup(value string, process *pb.Process) (uint32, error) {
++	gid, err := strconv.ParseUint(value, 10, 32)
++	if err != nil {
++		return 0, fmt.Errorf("invalid fs_group %q: %w", value, err)
++	}
++	user := process.GetUser()
++	if user == nil || (uint64(user.GID) != gid && !slices.Contains(user.AdditionalGids, uint32(gid))) {
++		return 0, fmt.Errorf("fs_group %d is not a group of the container process", gid)
++	}
++	return uint32(gid), nil
++}
++
++func mountReadOnly(mounts []*pb.Mount, destination string) bool {
++	for _, m := range mounts {
++		if m.Destination == destination {
++			return slices.Contains(m.Options, "ro")
++		}
++	}
++	return false
++}
++
++// mode bits that kubelet adds when it applies a pod's fsGroup to a volume
++const (
++	// owner and group can read and write
++	fsGroupFileMode = os.FileMode(0o660)
++	// owner and group can also enter the directory, and setgid makes new
++	// files in it inherit the group
++	fsGroupDirMode = os.FileMode(0o770) | os.ModeSetgid
++)
++
++// setVolumeOwnership applies a pod's fsGroup to the volume mounted at root as
++// kubelet does for fsGroupChangePolicy OnRootMismatch: unless root already has
++// the group, group rwx and setgid, every file under it gets the group and group
++// rw, and every directory also gets group x and setgid.
++//
++// The change policy does not reach the CSI driver, and CreateContainer runs
++// this for every container that mounts the volume, so the root check keeps
++// later containers from walking a large volume again.
++func setVolumeOwnership(root string, gid uint32) error {
++	info, err := os.Stat(root)
++	if err != nil {
++		return err
++	}
++	if hasVolumeOwnership(info, gid) {
++		return nil
++	}
++
++	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		info, err := d.Info()
++		if err != nil {
++			return err
++		}
++		if err := os.Lchown(path, -1, int(gid)); err != nil {
++			return err
++		}
++		if info.Mode()&os.ModeSymlink != 0 {
++			return nil
++		}
++		mode := fsGroupFileMode
++		if info.IsDir() {
++			mode = fsGroupDirMode
++		}
++		return os.Chmod(path, info.Mode()|mode)
++	})
++}
++
++// hasVolumeOwnership reports whether a volume root already has the fsGroup
++// applied: it belongs to the group and has the mode bits of fsGroupDirMode.
++func hasVolumeOwnership(root fs.FileInfo, gid uint32) bool {
++	st, ok := root.Sys().(*syscall.Stat_t)
++	if !ok {
++		return false
++	}
++	return st.Gid == gid && root.Mode()&fsGroupDirMode == fsGroupDirMode
++}
++
+ func isTargetPath(path, targetPath string) bool {
+ 	return targetPath != "" && targetPath == path
+ }
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go
+index b9c92d05..f90ede2b 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
++	"syscall"
+ 	"testing"
+ 
+ 	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/util"
+@@ -1035,6 +1036,34 @@ func TestCloudVolumesJSONParseError(t *testing.T) {
+ 		assert.Contains(t, err.Error(), "invalid lun")
+ 	})
+ 
++	t.Run("fs_group outside the container process groups returns error", func(t *testing.T) {
++		mock := &mockRedirector{}
++		i := &interceptor{
++			Redirector: mock,
++			nsPath:     "/run/netns/podns",
++		}
++
++		req := &pb.CreateContainerRequest{
++			ContainerId: "test-container",
++			OCI: &pb.Spec{
++				Process: &pb.Process{
++					User: &pb.User{UID: 1000, GID: 1000, AdditionalGids: []uint32{1000, 2000}},
++				},
++				Linux: &pb.Linux{
++					Namespaces: []*pb.LinuxNamespace{},
++				},
++				Annotations: map[string]string{
++					util.CloudVolumesAnnotationKey: `{"vol-0":{"mount_point":"/data","fs_type":"ext4","lun":"0","fs_group":"0"}}`,
++				},
++			},
++		}
++
++		ctx := context.Background()
++		_, err := i.CreateContainer(ctx, req)
++		assert.ErrorContains(t, err, "fs_group 0 is not a group of the container process")
++		assert.False(t, mock.createContainerCalled)
++	})
++
+ 	t.Run("valid cloud_volumes without device does not panic", func(t *testing.T) {
+ 		mock := &mockRedirector{}
+ 		i := &interceptor{
+@@ -1087,6 +1116,109 @@ func TestCloudVolumesJSONParseError(t *testing.T) {
+ 	})
+ }
+ 
++func TestCheckFSGroup(t *testing.T) {
++	process := &pb.Process{
++		User: &pb.User{UID: 1000, GID: 1000, AdditionalGids: []uint32{1000, 2000}},
++	}
++
++	tests := []struct {
++		name    string
++		value   string
++		process *pb.Process
++		want    uint32
++		wantErr string
++	}{
++		{name: "primary group", value: "1000", process: process, want: 1000},
++		{name: "supplementary group", value: "2000", process: process, want: 2000},
++		{name: "group the process lacks", value: "3000", process: process, wantErr: "not a group of the container process"},
++		{name: "no process", value: "2000", wantErr: "not a group of the container process"},
++		{name: "not a number", value: "staff", process: process, wantErr: "invalid fs_group"},
++		{name: "out of range", value: "4294967296", process: process, wantErr: "invalid fs_group"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, err := checkFSGroup(tt.value, tt.process)
++			if tt.wantErr != "" {
++				assert.ErrorContains(t, err, tt.wantErr)
++				return
++			}
++			require.NoError(t, err)
++			assert.Equal(t, tt.want, got)
++		})
++	}
++}
++
++func TestMountReadOnly(t *testing.T) {
++	mounts := []*pb.Mount{
++		{Destination: "/data", Options: []string{"rbind", "ro"}},
++		{Destination: "/scratch", Options: []string{"rbind", "rw"}},
++	}
++	assert.True(t, mountReadOnly(mounts, "/data"))
++	assert.False(t, mountReadOnly(mounts, "/scratch"))
++	assert.False(t, mountReadOnly(mounts, "/missing"))
++}
++
++func TestSetVolumeOwnership(t *testing.T) {
++	// a group the test user can chown files to
++	gid := uint32(os.Getgid())
++	if os.Geteuid() == 0 {
++		gid = 2000
++	} else if groups, err := os.Getgroups(); err == nil {
++		for _, g := range groups {
++			if uint32(g) != gid {
++				gid = uint32(g)
++				break
++			}
++		}
++	}
++
++	statGID := func(t *testing.T, path string) uint32 {
++		t.Helper()
++		info, err := os.Lstat(path)
++		require.NoError(t, err)
++		return info.Sys().(*syscall.Stat_t).Gid
++	}
++
++	t.Run("applies the group and permissions to the whole volume", func(t *testing.T) {
++		root := t.TempDir()
++		require.NoError(t, os.Chmod(root, 0o755))
++		dir := filepath.Join(root, "dir")
++		require.NoError(t, os.Mkdir(dir, 0o700))
++		file := filepath.Join(dir, "file")
++		require.NoError(t, os.WriteFile(file, nil, 0o600))
++		link := filepath.Join(root, "link")
++		require.NoError(t, os.Symlink("dir/file", link))
++
++		require.NoError(t, setVolumeOwnership(root, gid))
++
++		for path, want := range map[string]os.FileMode{
++			root: os.ModeDir | os.ModeSetgid | 0o775,
++			dir:  os.ModeDir | os.ModeSetgid | 0o770,
++			file: 0o660,
++		} {
++			info, err := os.Stat(path)
++			require.NoError(t, err)
++			assert.Equal(t, want, info.Mode(), path)
++			assert.Equal(t, gid, statGID(t, path), path)
++		}
++		assert.Equal(t, gid, statGID(t, link))
++	})
++
++	t.Run("leaves the volume alone when the root already matches", func(t *testing.T) {
++		root := t.TempDir()
++		require.NoError(t, os.Chown(root, -1, int(gid)))
++		require.NoError(t, os.Chmod(root, os.ModeSetgid|0o770))
++		file := filepath.Join(root, "file")
++		require.NoError(t, os.WriteFile(file, nil, 0o600))
++
++		require.NoError(t, setVolumeOwnership(root, gid))
++
++		info, err := os.Stat(file)
++		require.NoError(t, err)
++		assert.Equal(t, os.FileMode(0o600), info.Mode())
++	})
++}
++
+ func TestHasPartitions(t *testing.T) {
+ 	t.Run("returns false for nonexistent device", func(t *testing.T) {
+ 		assert.False(t, hasPartitions("nonexistent_device_xyz"))
+diff --git a/src/cloud-api-adaptor/test/e2e/csi_test.go b/src/cloud-api-adaptor/test/e2e/csi_test.go
+index 11b416a5..d1844284 100644
+--- a/src/cloud-api-adaptor/test/e2e/csi_test.go
++++ b/src/cloud-api-adaptor/test/e2e/csi_test.go
+@@ -227,6 +227,46 @@ func TestCSISingleDiskPersistence(t *testing.T) {
+ 	t.Log("PASSED: Single disk persistence verified")
+ }
+ 
++func TestCSINonRootFSGroup(t *testing.T) {
++	skipIfNoCluster(t)
++	cs := getClient(t)
++	ensureNamespace(t, cs)
++	ctx := context.Background()
++
++	pvcName := "e2e-fsgroup-pvc"
++	testData := "hello-fsgroup-e2e"
++
++	t.Log("Creating PVC")
++	cs.CoreV1().PersistentVolumeClaims(csiTestNamespace).Delete(ctx, pvcName, metav1.DeleteOptions{}) //nolint:errcheck
++	_, err := cs.CoreV1().PersistentVolumeClaims(csiTestNamespace).Create(ctx, newCSIPVC(csiTestNamespace, pvcName, "1Gi"), metav1.CreateOptions{})
++	if err != nil {
++		t.Fatalf("Failed to create PVC: %v", err)
++	}
++	defer cs.CoreV1().PersistentVolumeClaims(csiTestNamespace).Delete(ctx, pvcName, metav1.DeleteOptions{}) //nolint:errcheck
++
++	t.Log("Creating non-root writer pod with fsGroup")
++	// a fresh filesystem root is owned by root, so the write only succeeds
++	// once the PodVM has applied the fsGroup
++	writerPod := newCSIWriterPod(csiTestNamespace, "e2e-fsgroup-writer", pvcName, "/mnt/data", testData)
++	runAsUser, fsGroup := int64(1000), int64(2000)
++	writerPod.Spec.SecurityContext = &corev1.PodSecurityContext{
++		RunAsUser: &runAsUser,
++		FSGroup:   &fsGroup,
++	}
++	cs.CoreV1().Pods(csiTestNamespace).Delete(ctx, writerPod.Name, metav1.DeleteOptions{}) //nolint:errcheck
++	_, err = cs.CoreV1().Pods(csiTestNamespace).Create(ctx, writerPod, metav1.CreateOptions{})
++	if err != nil {
++		t.Fatalf("Failed to create writer pod: %v", err)
++	}
++	defer deletePodAndWait(t, cs, csiTestNamespace, writerPod.Name)
++
++	logs := waitForPodCompletion(t, cs, csiTestNamespace, writerPod.Name, podReadyTimeout)
++	t.Logf("Writer logs: %s", logs)
++	if !strings.Contains(logs, testData) {
++		t.Fatalf("non-root writer could not write to the volume: %q", strings.TrimSpace(logs))
++	}
++}
++
+ func TestCSIMultiDiskPersistence(t *testing.T) {
+ 	skipIfNoCluster(t)
+ 	cs := getClient(t)
+-- 
+2.43.7
+

@@ -1,0 +1,49 @@
+From 2d3df75f43e94715e727a5bcd94a27e412c004a8 Mon Sep 17 00:00:00 2001
+From: Dominic Evans <dominic.evans@uk.ibm.com>
+Date: Thu, 26 Nov 2026 16:43:20 +0000
+Subject: [PATCH] csi: reject an fsGroup that overflows an int
+Upstream-PR: https://github.com/confidential-containers/cloud-api-adaptor/pull/3491
+Upstream-Commit: 2d3df75f43e94715e727a5bcd94a27e412c004a8
+
+The fsGroup was parsed as 32 bits and converted to an int for chown,
+which reads 4294967295 as -1 and leaves the group unchanged.
+
+Parse it as 31 bits so that larger values are rejected.
+
+Signed-off-by: Dominic Evans <dominic.evans@uk.ibm.com>
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go | 3 ++-
+ .../pkg/forwarder/interceptor/interceptor_test.go              | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+index bdd9ef55..d6dda74f 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+@@ -271,7 +271,8 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ // untrusted host, so an unchecked value could make the volume writable by
+ // any group in the PodVM.
+ func checkFSGroup(value string, process *pb.Process) (uint32, error) {
+-	gid, err := strconv.ParseUint(value, 10, 32)
++	// 31 bits, as chown takes the group as an int and reads -1 as no change
++	gid, err := strconv.ParseUint(value, 10, 31)
+ 	if err != nil {
+ 		return 0, fmt.Errorf("invalid fs_group %q: %w", value, err)
+ 	}
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go
+index f90ede2b..c9e77824 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor_test.go
+@@ -1133,7 +1133,7 @@ func TestCheckFSGroup(t *testing.T) {
+ 		{name: "group the process lacks", value: "3000", process: process, wantErr: "not a group of the container process"},
+ 		{name: "no process", value: "2000", wantErr: "not a group of the container process"},
+ 		{name: "not a number", value: "staff", process: process, wantErr: "invalid fs_group"},
+-		{name: "out of range", value: "4294967296", process: process, wantErr: "invalid fs_group"},
++		{name: "out of range", value: "2147483648", process: process, wantErr: "invalid fs_group"},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+-- 
+2.43.7
+

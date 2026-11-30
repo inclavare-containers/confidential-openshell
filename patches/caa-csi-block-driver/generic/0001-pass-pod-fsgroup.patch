@@ -1,0 +1,153 @@
+From 6fa055b124dcc351f44f767f9f607eb5cdb4ae03 Mon Sep 17 00:00:00 2001
+From: Dominic Evans <dominic.evans@uk.ibm.com>
+Date: Mon, 19 Oct 2026 18:24:57 +0100
+Subject: [PATCH] driver: pass the pod fsGroup to the PodVM
+Upstream-PR: https://github.com/confidential-devhub/caa-csi-block-driver/pull/68
+Upstream-Commit: 6fa055b124dcc351f44f767f9f607eb5cdb4ae03
+
+A pod's fsGroup had no effect on its volume: kubelet applied it to the
+empty target path on the node, not to the filesystem mounted in the
+PodVM.
+
+Advertise VOLUME_MOUNT_GROUP so that kubelet passes the fsGroup to
+NodePublishVolume, and record it in mountInfo.json under the fsGroup
+metadata key for CAA to apply in the PodVM.
+
+Signed-off-by: Dominic Evans <dominic.evans@uk.ibm.com>
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ docs/architecture.md          |  4 +++
+ pkg/driver/nodeserver.go      | 18 +++++++++++
+ pkg/driver/nodeserver_test.go | 58 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+)
+
+diff --git a/docs/architecture.md b/docs/architecture.md
+index f2a93f15..33d0d5fc 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -37,6 +37,10 @@ after the instance reaches `running` state).
+    volume path (a cloud volume ID for AWS/Azure, or a local device for libvirt).
+ 5. kubelet calls `NodePublishVolume` → CSI driver writes a `mountInfo.json`
+    file under the Kata direct-volumes path so the CAA proxy can read it.
++   When the pod sets `fsGroup`, kubelet passes it as `VolumeMountGroup`
++   (the driver advertises `VOLUME_MOUNT_GROUP`) and the driver records it in
++   the `fsGroup` metadata key for the PodVM to apply. Kubelet does not chown
++   the target path itself, since that is an empty directory on the node.
+ 
+ ### 2. PodVM Attachment
+ 
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index 368006ed..257a77c5 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -30,6 +30,11 @@ const (
+ 	defaultKataDirectVolumeRootPath = "/run/kata-containers/shared/direct-volumes"
+ 	mountInfoFileName               = "mountInfo.json"
+ 	volumeStatsTimeout              = 10 * time.Second
++
++	// fsGroupMetadataKey is the mountInfo.json metadata key kata-runtime
++	// direct-volume uses for the group that owns the volume. The pod VM
++	// applies it after mounting the volume.
++	fsGroupMetadataKey = "fsGroup"
+ )
+ 
+ func getKataDirectVolumeRootPath() string {
+@@ -200,6 +205,9 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	if attrib["cloud-volume-path"] == "" {
+ 		attrib["cloud-volume-path"] = devicePath
+ 	}
++	if gid := req.GetVolumeCapability().GetMount().GetVolumeMountGroup(); gid != "" {
++		attrib[fsGroupMetadataKey] = gid
++	}
+ 
+ 	info := mountInfoJSON{
+ 		VolumeType: "directvol",
+@@ -433,6 +441,16 @@ func (ns *nodeServer) NodeGetCapabilities(_ context.Context, _ *csi.NodeGetCapab
+ 					},
+ 				},
+ 			},
++			{
++				// with this kubelet passes the pod's fsGroup to NodePublishVolume
++				// and skips its own chown, which would only reach the empty target
++				// path on the node and not the filesystem in the pod VM
++				Type: &csi.NodeServiceCapability_Rpc{
++					Rpc: &csi.NodeServiceCapability_RPC{
++						Type: csi.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP,
++					},
++				},
++			},
+ 		},
+ 	}, nil
+ }
+diff --git a/pkg/driver/nodeserver_test.go b/pkg/driver/nodeserver_test.go
+index d45afd46..f302c437 100644
+--- a/pkg/driver/nodeserver_test.go
++++ b/pkg/driver/nodeserver_test.go
+@@ -53,6 +53,64 @@ func TestParseKataVolumeStats(t *testing.T) {
+ 	}
+ }
+ 
++func TestNodePublishVolume(t *testing.T) {
++	publish := func(t *testing.T, mount *csi.VolumeCapability_MountVolume) mountInfoJSON {
++		t.Helper()
++		rootDir := t.TempDir()
++		t.Setenv("KATA_DIRECT_VOLUME_ROOT_PATH", rootDir)
++		targetPath := filepath.Join(t.TempDir(), "pods", "uid", "volumes", "kubernetes.io~csi", "pvc", "mount")
++
++		ns := &nodeServer{devices: map[string]string{"vol-1": "vol-0123456789abcdef0"}}
++		_, err := ns.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
++			VolumeId:   "vol-1",
++			TargetPath: targetPath,
++			VolumeCapability: &csi.VolumeCapability{
++				AccessType: &csi.VolumeCapability_Mount{Mount: mount},
++			},
++		})
++		if err != nil {
++			t.Fatalf("NodePublishVolume() error = %v", err)
++		}
++
++		data, err := os.ReadFile(filepath.Join(rootDir, b64.URLEncoding.EncodeToString([]byte(targetPath)), mountInfoFileName))
++		if err != nil {
++			t.Fatal(err)
++		}
++		var info mountInfoJSON
++		if err := json.Unmarshal(data, &info); err != nil {
++			t.Fatal(err)
++		}
++		return info
++	}
++
++	t.Run("records the pod fsGroup for the pod VM", func(t *testing.T) {
++		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4", VolumeMountGroup: "2000"})
++		if got := info.Metadata["fsGroup"]; got != "2000" {
++			t.Fatalf("metadata fsGroup = %q, want %q", got, "2000")
++		}
++	})
++
++	t.Run("omits fsGroup when the pod sets none", func(t *testing.T) {
++		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4"})
++		if got, ok := info.Metadata["fsGroup"]; ok {
++			t.Fatalf("metadata fsGroup = %q, want it unset", got)
++		}
++	})
++}
++
++func TestNodeGetCapabilities(t *testing.T) {
++	resp, err := (&nodeServer{}).NodeGetCapabilities(t.Context(), &csi.NodeGetCapabilitiesRequest{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, c := range resp.GetCapabilities() {
++		if c.GetRpc().GetType() == csi.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP {
++			return
++		}
++	}
++	t.Fatal("VOLUME_MOUNT_GROUP not advertised, so kubelet will not pass the pod fsGroup")
++}
++
+ // writeMountInfoDir creates a base64-encoded dir under rootDir with a
+ // mountInfo.json inside it. Returns the dir path.
+ func writeMountInfoDir(t *testing.T, rootDir, targetPath string, info *mountInfoJSON) string {
+-- 
+2.43.7
+
