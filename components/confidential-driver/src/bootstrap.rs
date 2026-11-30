@@ -669,9 +669,25 @@ impl BootstrapStore {
                 return Err(StoreError::Conflict);
             }
         } else {
-            atomic_new(&path, &serde_json::to_vec(&owner)?)?;
+            atomic_replace(&path, &serde_json::to_vec(&owner)?)?;
         }
         Ok(())
+    }
+
+    pub(super) fn workspace_owner_matches(
+        &self,
+        sandbox_id: &str,
+        namespace: &str,
+        uid: &str,
+    ) -> Result<bool> {
+        let path = self.workspace_owner(sandbox_id, &workspace_hash(namespace, uid));
+        match self.read_workspace_owner(&path) {
+            Ok(owner) => Ok(owner.sandbox_id == sandbox_id
+                && owner.namespace == namespace
+                && owner.sandbox_cr_uid == uid),
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Fence new publication and snapshot only identities belonging to the

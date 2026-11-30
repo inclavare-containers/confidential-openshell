@@ -2369,28 +2369,29 @@ impl KubernetesComputeDriver {
         sandbox_id: &str,
         objects: Vec<DynamicObject>,
     ) -> Result<Option<DynamicObject>, String> {
-        if objects.is_empty() {
-            return Ok(None);
+        let had_candidates = !objects.is_empty();
+        let mut owned = None;
+        for object in objects {
+            let (Some(namespace), Some(uid)) = (
+                object.metadata.namespace.as_deref(),
+                object.metadata.uid.as_deref(),
+            ) else {
+                continue;
+            };
+            if self
+                .confidential
+                .store
+                .workspace_owner_matches(sandbox_id, namespace, uid)
+                .map_err(|error| format!("read confidential sandbox ownership: {error}"))?
+                && owned.replace(object).is_some()
+            {
+                return Err("multiple Kubernetes Sandboxes match trusted owners".to_string());
+            }
         }
-        let owners = self
-            .confidential
-            .store
-            .workspace_owners()
-            .map_err(|error| format!("read confidential sandbox ownership: {error}"))?;
-        let mut owned = objects.into_iter().filter(|object| {
-            owners.iter().any(|owner| {
-                owner.sandbox_id == sandbox_id
-                    && object.metadata.namespace.as_deref() == Some(owner.namespace.as_str())
-                    && object.metadata.uid.as_deref() == Some(owner.sandbox_cr_uid.as_str())
-            })
-        });
-        let object = owned
-            .next()
-            .ok_or_else(|| "no Kubernetes Sandbox matches the trusted owner".to_string())?;
-        if owned.next().is_some() {
-            return Err("multiple Kubernetes Sandboxes match trusted owners".to_string());
+        if owned.is_none() && had_candidates {
+            return Err("no Kubernetes Sandbox matches the trusted owner".to_string());
         }
-        Ok(Some(object))
+        Ok(owned)
     }
     /// Resolve only a unique, live driver-owned supervisor. Multi-member pool
     /// resolution must use the HA assignment/member API rather than guess.
@@ -2860,43 +2861,49 @@ impl KubernetesComputeDriver {
                 )));
             }
         };
-        let runtime_identity = match Box::pin(self.create_sandbox_runtime_companions(
-            sandbox,
-            &target_namespace,
-            &kube_name,
-            &agent_sandbox_api,
-            &created,
-            &obj,
-            &proxy_names,
-            &generation,
-            &bootstrap_attempt,
-            resolved_user_id,
-            resolved_group_id,
-            &main_process_spec,
-            &log_level,
-        ))
+        let cr_uid = created.metadata.uid.as_deref().ok_or_else(|| {
+            KubernetesDriverError::Precondition("created Sandbox CR has no UID".to_string())
+        })?;
+        let runtime_identity = match async {
+            self.confidential
+                .store
+                .record_workspace_owner(&sandbox.id, &target_namespace, cr_uid)
+                .map_err(|error| {
+                    KubernetesDriverError::Precondition(format!(
+                        "record trusted Sandbox CR owner: {error}"
+                    ))
+                })?;
+            Box::pin(self.create_sandbox_runtime_companions(
+                sandbox,
+                &target_namespace,
+                &kube_name,
+                &agent_sandbox_api,
+                cr_uid,
+                &obj,
+                &proxy_names,
+                &generation,
+                &bootstrap_attempt,
+                resolved_user_id,
+                resolved_group_id,
+                &main_process_spec,
+                &log_level,
+            ))
+            .await
+        }
         .await
         {
             Ok(runtime_identity) => runtime_identity,
             Err(error) => {
                 warn!(sandbox_id = %sandbox.id, %error, "sandbox-runtime provisioning failed; rolling back Sandbox CR");
-                let cr_uid = created.metadata.uid.as_deref().ok_or_else(|| {
-                    KubernetesDriverError::Precondition(
-                        "created Sandbox CR lacks UID during rollback".to_string(),
-                    )
-                })?;
                 let marker = self
                     .confidential
                     .store
-                    .record_workspace_owner(&sandbox.id, &target_namespace, cr_uid)
-                    .and_then(|()| {
-                        self.confidential.store.begin_delete(
-                            &sandbox.id,
-                            &target_namespace,
-                            cr_uid,
-                            Some((&generation, &bootstrap_attempt)),
-                        )
-                    })
+                    .begin_delete(
+                        &sandbox.id,
+                        &target_namespace,
+                        cr_uid,
+                        Some((&generation, &bootstrap_attempt)),
+                    )
                     .map_err(|revoke_error| {
                         KubernetesDriverError::Message(format!(
                             "provisioning failed: {error}; rollback fence pending: {revoke_error}"
@@ -3293,7 +3300,7 @@ impl KubernetesComputeDriver {
         namespace: &str,
         cr_name: &str,
         sandbox_api: &AgentSandboxApi,
-        sandbox_cr: &DynamicObject,
+        cr_uid: &str,
         trusted_cr: &DynamicObject,
         names: &SandboxRuntimeNames,
         generation: &str,
@@ -3304,9 +3311,6 @@ impl KubernetesComputeDriver {
         log_level: &str,
     ) -> Result<String, KubernetesDriverError> {
         let staged = self.read_staged_bootstrap_material().await?;
-        let cr_uid = sandbox_cr.metadata.uid.as_deref().ok_or_else(|| {
-            KubernetesDriverError::Message("created Sandbox CR has no UID".to_string())
-        })?;
         let mut expected_workload: Pod = serde_json::from_value(serde_json::json!({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": trusted_cr.data["spec"]["podTemplate"]["metadata"],
@@ -10315,6 +10319,53 @@ mod tests {
                 "labels": {LABEL_SANDBOX_ID: "sandbox-id"}
             }
         })
+    }
+
+    fn read_test_sandbox(uid: &str) -> serde_json::Value {
+        let mut sandbox = delete_test_sandbox(uid);
+        sandbox["metadata"]["labels"] = serde_json::json!({
+            LABEL_SANDBOX_ID: "sandbox-id",
+            LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+            LABEL_SANDBOX_NAME: "sandbox-name",
+            LABEL_SANDBOX_WORKSPACE: "workspace",
+        });
+        sandbox["metadata"]["annotations"] = serde_json::json!({
+            ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION: "invalid",
+        });
+        sandbox
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_sandbox_reads_the_exact_owner_while_publication_is_locked() {
+        let (driver, steps) = delete_test_driver(vec![(
+            http::Method::GET,
+            "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes",
+            kube_test_response(
+                http::StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion":"agents.x-k8s.io/v1beta1", "kind":"SandboxList",
+                    "items":[read_test_sandbox("forged-uid"), read_test_sandbox("old-uid")]
+                }),
+            ),
+        )]);
+        driver
+            .confidential
+            .store
+            .record_workspace_owner("sandbox-id", "openshell", "old-uid")
+            .unwrap();
+        let lock = std::fs::File::open(driver.confidential.policy_tools_dir.join(".lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let sandbox = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move { driver.get_sandbox("sandbox-id").await }),
+        )
+        .await
+        .expect("GET must complete while publication is locked")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(sandbox.id, "sandbox-id");
+        assert!(steps.lock().unwrap().is_empty());
     }
 
     #[test]
