@@ -31,6 +31,15 @@ class GuestPermissionContract(unittest.TestCase):
         modes = image.verify_public_permissions(self.root)
         self.assertEqual(modes['/usr/lib/systemd/systemd-timesyncd'], '0o755')
 
+    def test_native_agent_prepares_the_dns_mount_target_before_starting(self):
+        unit = ROOT / 'deployment/guest/files/etc/systemd/system/openshell-kata-agent.service'
+        lines = unit.read_text().splitlines()
+        directory = lines.index('ExecStartPre=/usr/bin/mkdir -p /run/systemd/resolve')
+        stub = lines.index('ExecStartPre=/usr/bin/touch /run/systemd/resolve/stub-resolv.conf')
+        agent = next(i for i, line in enumerate(lines) if line.startswith('ExecStart='))
+        self.assertLess(directory, stub)
+        self.assertLess(stub, agent)
+
     def test_private_checkout_directory_modes_are_rejected(self):
         for name in ('usr', 'etc', 'usr/lib/systemd', 'usr/local/bin'):
             with self.subTest(path=name):
