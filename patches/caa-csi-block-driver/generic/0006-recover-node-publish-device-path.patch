@@ -1,0 +1,178 @@
+From b90ee02e9f8486ef287f9756baec56cc470c529a Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:39:17 +0800
+Subject: [PATCH] node: recover the publish device path after restart
+
+Return the provider path in CreateVolume responses and use it after restart. Reject disagreement with the staged path before writing mount information and cache the path after successful publication.
+
+Upstream-Status: Pending
+Depends-on: CSI generic/0004-publish-csi-mount-properties.patch (P-A)
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/controllerserver.go           |  2 +
+ pkg/driver/node_publish_recovery_test.go | 94 ++++++++++++++++++++++++
+ pkg/driver/nodeserver.go                 | 14 +++-
+ 3 files changed, 106 insertions(+), 4 deletions(-)
+ create mode 100644 pkg/driver/node_publish_recovery_test.go
+
+diff --git a/pkg/driver/controllerserver.go b/pkg/driver/controllerserver.go
+index 21498b1e..e257196e 100644
+--- a/pkg/driver/controllerserver.go
++++ b/pkg/driver/controllerserver.go
+@@ -133,6 +133,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 		for k, v := range rec.Params {
+ 			volumeCtx[k] = v
+ 		}
++		volumeCtx["cloud-volume-path"] = rec.Path
+ 		return &csi.CreateVolumeResponse{
+ 			Volume: &csi.Volume{
+ 				VolumeId:           req.GetName(),
+@@ -207,6 +208,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 	for k, v := range volInfo.Metadata {
+ 		volumeCtx[k] = v
+ 	}
++	volumeCtx["cloud-volume-path"] = volInfo.Path
+ 
+ 	vol := &csi.Volume{
+ 		VolumeId:           req.GetName(),
+diff --git a/pkg/driver/node_publish_recovery_test.go b/pkg/driver/node_publish_recovery_test.go
+new file mode 100644
+index 00000000..37b95e88
+--- /dev/null
++++ b/pkg/driver/node_publish_recovery_test.go
+@@ -0,0 +1,94 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package driver
++
++import (
++	b64 "encoding/base64"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/container-storage-interface/spec/lib/go/csi"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func TestNodePublishVolumeAfterRestart(t *testing.T) {
++	root := t.TempDir()
++	t.Setenv("KATA_DIRECT_VOLUME_ROOT_PATH", root)
++	controller := &controllerServer{store: &volumeStore{dir: t.TempDir()}}
++	create := libvirtCreateRequest(t)
++	create.CapacityRange = &csi.CapacityRange{RequiredBytes: 32 << 20}
++	created, err := controller.CreateVolume(t.Context(), create)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rec, err := controller.store.Load(create.Name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	replayed, err := controller.CreateVolume(t.Context(), create)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, volume := range []*csi.Volume{created.Volume, replayed.Volume} {
++		if got := volume.VolumeContext["cloud-volume-path"]; got != rec.Path {
++			t.Fatalf("controller returned path %q, want %q", got, rec.Path)
++		}
++	}
++
++	node := newNodeServer("node")
++	capability := create.VolumeCapabilities[0]
++	staging := t.TempDir()
++	if _, err := node.NodeStageVolume(t.Context(), &csi.NodeStageVolumeRequest{
++		VolumeId:          create.Name,
++		VolumeContext:     created.Volume.VolumeContext,
++		VolumeCapability:  capability,
++		StagingTargetPath: staging,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	target := filepath.Join(t.TempDir(), "mount")
++	publish := &csi.NodePublishVolumeRequest{
++		VolumeId:          create.Name,
++		VolumeContext:     replayed.Volume.VolumeContext,
++		VolumeCapability:  capability,
++		TargetPath:        target,
++		StagingTargetPath: staging,
++	}
++	infoPath := filepath.Join(root, b64.URLEncoding.EncodeToString([]byte(target)), mountInfoFileName)
++	publish.VolumeContext["cloud-volume-path"] = rec.Path + "-other"
++	if _, err := node.NodePublishVolume(t.Context(), publish); status.Code(err) != codes.FailedPrecondition {
++		t.Fatalf("first publish with conflicting device path returned %v, want FailedPrecondition", err)
++	}
++	for _, path := range []string{target, infoPath} {
++		if _, err := os.Stat(path); !os.IsNotExist(err) {
++			t.Fatalf("rejected publish changed %s: %v", path, err)
++		}
++	}
++	publish.VolumeContext["cloud-volume-path"] = rec.Path
++	if _, err := node.NodePublishVolume(t.Context(), publish); err != nil {
++		t.Fatal(err)
++	}
++	node = newNodeServer("node")
++	if _, err := node.NodePublishVolume(t.Context(), publish); err != nil {
++		t.Fatalf("publish without restaging after restart: %v", err)
++	}
++	publish.VolumeContext = nil
++	if _, err := node.NodePublishVolume(t.Context(), publish); err != nil {
++		t.Fatalf("publish using recovered device path: %v", err)
++	}
++	data, err := os.ReadFile(infoPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var info mountInfoJSON
++	if err := json.Unmarshal(data, &info); err != nil {
++		t.Fatal(err)
++	}
++	if info.Device != rec.Path || info.Metadata["cloud-volume-path"] != rec.Path {
++		t.Fatalf("published device %q, metadata path %q, want %q", info.Device, info.Metadata["cloud-volume-path"], rec.Path)
++	}
++}
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index c2c1fb8f..c3557ece 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -195,9 +195,16 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	}
+ 
+ 	ns.mu.Lock()
++	defer ns.mu.Unlock()
+ 	devicePath := ns.devices[volumeID]
+-	ns.mu.Unlock()
++	contextPath := req.GetVolumeContext()["cloud-volume-path"]
+ 
++	if devicePath == "" {
++		// Kubelet may replay Publish without repeating Stage after the plugin restarts.
++		devicePath = contextPath
++	} else if contextPath != "" && contextPath != devicePath {
++		return nil, status.Errorf(codes.FailedPrecondition, "volume %s device path conflicts with volume context", volumeID)
++	}
+ 	if devicePath == "" {
+ 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s not staged (no device path)", volumeID)
+ 	}
+@@ -208,9 +215,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	}
+ 
+ 	attrib["cloud-volume-id"] = volumeID
+-	if attrib["cloud-volume-path"] == "" {
+-		attrib["cloud-volume-path"] = devicePath
+-	}
++	attrib["cloud-volume-path"] = devicePath
+ 	if gid := mount.GetVolumeMountGroup(); gid != "" {
+ 		attrib[fsGroupMetadataKey] = gid
+ 	}
+@@ -247,6 +252,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	if err := os.MkdirAll(targetPath, 0750); err != nil {
+ 		return nil, status.Errorf(codes.Internal, "failed to create target path %s: %v", targetPath, err)
+ 	}
++	ns.devices[volumeID] = devicePath
+ 
+ 	nsLogger.Printf("NodePublishVolume: %s published at %s (device=%s, provider=%s)",
+ 		volumeID, targetPath, devicePath, attrib["cloud-provider"])
