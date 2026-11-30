@@ -1,0 +1,437 @@
+From 65dcb1f2fba79c9e2b3c9879774d25d96da9631a Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:39:21 +0800
+Subject: [PATCH] volumes: honor CSI mount properties in the guest
+
+Carry filesystem mount options through the proxy and apply them to
+the guest mount. Honor read-only requests without initializing a
+blank disk and keep the container bind and fsGroup behavior aligned
+with the filesystem access mode.
+
+Proposed for upstream.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../pkg/adaptor/proxy/cloud_volumes_test.go   | 15 ++--
+ .../pkg/adaptor/proxy/service.go              | 37 +++-----
+ .../pkg/forwarder/interceptor/interceptor.go  | 87 ++++++++++++------
+ .../interceptor/mount_properties_test.go      | 90 +++++++++++++++++++
+ src/cloud-api-adaptor/pkg/util/cloud.go       | 12 +--
+ 5 files changed, 178 insertions(+), 63 deletions(-)
+ create mode 100644 src/cloud-api-adaptor/pkg/forwarder/interceptor/mount_properties_test.go
+
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
+index 189ce09a..9bf7e200 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/cloud_volumes_test.go
+@@ -138,8 +138,9 @@ func TestCloudVolumes_FsTypeFromMountInfo(t *testing.T) {
+ 	volPath := "/var/lib/kubelet/pods/" + podUID + "/volumes/kubernetes.io~csi/pvc-xfs/mount"
+ 
+ 	writeTestMountInfo(t, dir, volPath, map[string]interface{}{
+-		"device": "disk-xfs",
+-		"fstype": "xfs",
++		"device":  "disk-xfs",
++		"fstype":  "xfs",
++		"options": []string{"noatime", "ro"},
+ 	})
+ 
+ 	req := newCreateContainerRequest("test-fstype").
+@@ -156,12 +157,13 @@ func TestCloudVolumes_FsTypeFromMountInfo(t *testing.T) {
+ 	_, err := service.CreateContainer(context.Background(), req)
+ 	require.NoError(t, err)
+ 
+-	var cloudVolumes map[string]map[string]string
++	var cloudVolumes map[string]util.CloudVolumeAnnotation
+ 	require.NoError(t, json.Unmarshal([]byte(req.OCI.Annotations["io.confidentialcontainers.org.cloud_volumes"]), &cloudVolumes))
+-	assert.Equal(t, "xfs", cloudVolumes["vol-0"]["fs_type"])
++	assert.Equal(t, "xfs", cloudVolumes["vol-0"].FSType)
++	assert.Equal(t, []string{"noatime", "ro"}, cloudVolumes["vol-0"].Options)
+ }
+ 
+-func TestCloudVolumes_FsTypeFallsBackToExt4(t *testing.T) {
++func TestCloudVolumes_PreservesUnspecifiedFsType(t *testing.T) {
+ 	dir := t.TempDir()
+ 	overrideKataDirectVolumesDir(t, dir)
+ 
+@@ -191,7 +193,8 @@ func TestCloudVolumes_FsTypeFallsBackToExt4(t *testing.T) {
+ 
+ 	var cloudVolumes map[string]map[string]string
+ 	require.NoError(t, json.Unmarshal([]byte(req.OCI.Annotations["io.confidentialcontainers.org.cloud_volumes"]), &cloudVolumes))
+-	assert.Equal(t, "ext4", cloudVolumes["vol-0"]["fs_type"])
++	require.Contains(t, cloudVolumes, "vol-0")
++	assert.Empty(t, cloudVolumes["vol-0"]["fs_type"])
+ }
+ 
+ func TestCloudVolumes_NoAnnotationWhenNoCSIVolumes(t *testing.T) {
+diff --git a/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go b/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
+index d1a8986a..5e70b472 100644
+--- a/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
++++ b/src/cloud-api-adaptor/pkg/adaptor/proxy/service.go
+@@ -74,7 +74,9 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 	if len(req.OCI.Annotations) > 0 {
+ 		logger.Print("    annotations:")
+ 		for k, v := range req.OCI.Annotations {
+-			logger.Printf("        %s: %s", k, v)
++			if k != util.CloudVolumesAnnotationKey {
++				logger.Printf("        %s: %s", k, v)
++			}
+ 		}
+ 	}
+ 
+@@ -138,39 +140,21 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 				logger.Printf("could not read mountInfo.json for %s: %v", decodedPath, err)
+ 				continue
+ 			}
+-			var mountInfo map[string]interface{}
++			var mountInfo util.DirectVolumeMountInfo
+ 			if err := json.Unmarshal(data, &mountInfo); err != nil {
+ 				logger.Printf("could not parse mountInfo.json for %s: %v", decodedPath, err)
+ 				continue
+ 			}
+ 
+-			diskID := ""
+-			fsGroup := ""
+-			if md, ok := mountInfo["metadata"].(map[string]interface{}); ok {
+-				if cp, ok := md["cloud-volume-path"].(string); ok && cp != "" {
+-					diskID = cp
+-				}
+-				// set by the CSI driver from the pod's fsGroup, under the key
+-				// kata-runtime direct-volume uses
+-				if fg, ok := md["fsGroup"].(string); ok {
+-					fsGroup = fg
+-				}
+-			}
++			diskID := mountInfo.Metadata["cloud-volume-path"]
+ 			if diskID == "" {
+-				if d, ok := mountInfo["device"].(string); ok {
+-					diskID = d
+-				}
++				diskID = mountInfo.Device
+ 			}
+ 			if diskID == "" {
+ 				logger.Printf("cloud volume at %s has no disk ID, skipping", decodedPath)
+ 				continue
+ 			}
+ 
+-			fsType := "ext4"
+-			if ft, ok := mountInfo["fstype"].(string); ok && ft != "" {
+-				fsType = ft
+-			}
+-
+ 			mountDest := ""
+ 			for _, m := range req.OCI.Mounts {
+ 				if m.Source == decodedPath {
+@@ -198,13 +182,14 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 			volKey := fmt.Sprintf("vol-%d", canonicalIdx)
+ 			cloudVolumes[volKey] = util.CloudVolumeAnnotation{
+ 				MountPoint: mountDest,
+-				FSType:     fsType,
++				FSType:     mountInfo.FsType,
+ 				LUN:        fmt.Sprintf("%d", canonicalIdx),
+ 				Device:     device,
+ 				DiskID:     diskID,
+-				FSGroup:    fsGroup,
++				FSGroup:    mountInfo.Metadata["fsGroup"],
++				Options:    mountInfo.Options,
+ 			}
+-			logger.Printf("Detected cloud volume %s -> %s (lun=%d, disk=%s, fs=%s)", volKey, mountDest, canonicalIdx, diskID, fsType)
++			logger.Printf("Detected cloud volume %s -> %s (lun=%d, disk=%s, fs=%s)", volKey, mountDest, canonicalIdx, diskID, mountInfo.FsType)
+ 			canonicalIdx++
+ 		}
+ 	}
+@@ -215,7 +200,7 @@ func (s *proxyService) CreateContainer(ctx context.Context, req *pb.CreateContai
+ 			logger.Printf("failed to marshal cloud_volumes annotation: %v", err)
+ 		} else {
+ 			req.OCI.Annotations[util.CloudVolumesAnnotationKey] = string(cvJSON)
+-			logger.Printf("Set cloud_volumes annotation: %s", string(cvJSON))
++			logger.Printf("Set cloud_volumes annotation for %d volumes", len(cloudVolumes))
+ 		}
+ 	}
+ 
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+index d6dda74f..268cfa6f 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+@@ -155,6 +155,11 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 			volInfo := cloudVolumes[volName]
+ 			mountPoint := volInfo.MountPoint
+ 			fsType := volInfo.FSType
++			options := strings.Join(volInfo.Options, ",")
++			readOnly, err := volumeMountReadOnly(options)
++			if err != nil {
++				return nil, fmt.Errorf("cloud volume %s: %w", volName, err)
++			}
+ 			lunStr := volInfo.LUN
+ 			if mountPoint == "" || lunStr == "" {
+ 				return nil, fmt.Errorf("cloud volume %s missing required mount_point or lun field", volName)
+@@ -165,10 +170,7 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 				return nil, fmt.Errorf("cloud volume %q has unsafe name", volName)
+ 			}
+ 
+-			if fsType == "" {
+-				fsType = "ext4"
+-			}
+-			if !allowedFSTypes[fsType] {
++			if fsType != "" && !allowedFSTypes[fsType] {
+ 				return nil, fmt.Errorf("cloud volume %s requests unsupported filesystem type %q (allowed: ext4, ext3, xfs)", volName, fsType)
+ 			}
+ 
+@@ -206,13 +208,13 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 				return nil, fmt.Errorf("cloud volume %s device %s not available: %w", volName, device, err)
+ 			}
+ 
+-			if err := formatAndMount(device, hostMountPoint, fsType); err != nil {
++			if err := formatAndMount(device, hostMountPoint, fsType, options, readOnly); err != nil {
+ 				return nil, fmt.Errorf("failed to mount cloud volume %s at %s: %w", volName, hostMountPoint, err)
+ 			}
+ 			i.cloudMountPaths = append(i.cloudMountPaths, hostMountPoint)
+ 
+ 			// kubelet skips fsGroup for read-only volumes
+-			if fsGroup != nil && !mountReadOnly(req.OCI.Mounts, mountPoint) {
++			if fsGroup != nil && !readOnly && !mountReadOnly(req.OCI.Mounts, mountPoint) {
+ 				logger.Printf("cloud volume %s: applying fsGroup %d to %s", volName, *fsGroup, hostMountPoint)
+ 				if err := setVolumeOwnership(hostMountPoint, *fsGroup); err != nil {
+ 					return nil, fmt.Errorf("applying fsGroup %d to cloud volume %s: %w", *fsGroup, volName, err)
+@@ -224,6 +226,13 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 				if m.Destination == mountPoint {
+ 					req.OCI.Mounts[idx].Source = hostMountPoint
+ 					req.OCI.Mounts[idx].Type = "bind"
++					if readOnly {
++						options := slices.DeleteFunc(m.Options, func(option string) bool { return option == "rw" })
++						if !slices.Contains(options, "ro") {
++							options = append(options, "ro")
++						}
++						req.OCI.Mounts[idx].Options = options
++					}
+ 					logger.Printf("cloud volume %s: rewrote mount source to %s", volName, hostMountPoint)
+ 					rewrote = true
+ 					break
+@@ -899,27 +908,52 @@ func waitForDevice(device string) error {
+ 	return fmt.Errorf("device %s not available after 60s", device)
+ }
+ 
+-func formatAndMount(device, mountPoint, fsType string) error {
+-	if fsType == "" {
+-		fsType = "ext4"
++// volumeMountReadOnly follows mount's ordered access flags. Filesystem
++// options may contain commas inside double-quoted values.
++func volumeMountReadOnly(options string) (bool, error) {
++	var readOnly, quoted bool
++	for option := range strings.SplitSeq(options, ",") {
++		if !quoted {
++			switch option {
++			case "ro":
++				readOnly = true
++			case "rw":
++				readOnly = false
++			case "bind", "rbind", "remount", "move", "shared", "rshared", "slave", "rslave", "private", "rprivate", "unbindable", "runbindable":
++				return false, fmt.Errorf("mount operation %q is not a filesystem option", option)
++			}
++		}
++		if strings.Count(option, `"`)%2 != 0 {
++			quoted = !quoted
++		}
+ 	}
+-	if !allowedFSTypes[fsType] {
+-		return fmt.Errorf("unsupported filesystem type %q", fsType)
++	if quoted {
++		return false, fmt.Errorf("unterminated quote in mount options")
+ 	}
++	return readOnly, nil
++}
+ 
++func formatAndMount(device, mountPoint, fsType, options string, readOnly bool) error {
+ 	if alreadyMounted, err := mountinfo.Mounted(mountPoint); err == nil && alreadyMounted {
+ 		logger.Printf("Mount point %s is already mounted, treating as success", mountPoint)
+ 		return nil
+ 	}
+ 
+-	// Try mounting first — if the disk already has a valid filesystem, this
+-	// avoids any risk of accidentally reformatting it.
+-	mountCmd := exec.Command("mount", "-t", fsType, device, mountPoint)
+-	if mountOut, mountErr := mountCmd.CombinedOutput(); mountErr == nil {
++	if fsType == "" {
++		fsType = "ext4"
++	}
++	var mountArgs []string
++	if options != "" {
++		mountArgs = append(mountArgs, "-o", options)
++	}
++	mountArgs = append(mountArgs, device, mountPoint)
++	typedArgs := append([]string{"-t", fsType}, mountArgs...)
++
++	// Try mounting first so existing filesystems do not need formatting.
++	// Mount may echo options that include sensitive data.
++	if err := exec.Command("mount", typedArgs...).Run(); err == nil {
+ 		logger.Printf("Mounted existing filesystem on %s at %s (type=%s)", device, mountPoint, fsType)
+ 		return nil
+-	} else {
+-		logger.Printf("Initial mount of %s failed (expected for new disks): %s", device, strings.TrimSpace(string(mountOut)))
+ 	}
+ 
+ 	// Mount failed — check if there's any filesystem using blkid with retries.
+@@ -928,13 +962,11 @@ func formatAndMount(device, mountPoint, fsType string) error {
+ 		out, err := exec.Command("blkid", "-p", device).CombinedOutput()
+ 		outStr := strings.TrimSpace(string(out))
+ 		if err == nil && len(outStr) > 0 {
+-			autoMount := exec.Command("mount", device, mountPoint)
+-			if autoOut, autoErr := autoMount.CombinedOutput(); autoErr == nil {
+-				logger.Printf("Mounted %s at %s (auto-detected type from: %s)", device, mountPoint, outStr)
+-				return nil
+-			} else {
+-				return fmt.Errorf("device %s has filesystem signature (%s) but mount failed: %s", device, outStr, strings.TrimSpace(string(autoOut)))
++			if err := exec.Command("mount", mountArgs...).Run(); err != nil {
++				return fmt.Errorf("device %s has a filesystem but auto-detected mount failed: %w", device, err)
+ 			}
++			logger.Printf("Mounted %s at %s using the detected filesystem", device, mountPoint)
++			return nil
+ 		}
+ 		if err != nil {
+ 			// Exit code 2 = no valid filesystem found (safe to format)
+@@ -956,6 +988,10 @@ func formatAndMount(device, mountPoint, fsType string) error {
+ 		return fmt.Errorf("cannot determine filesystem state of %s after retries; refusing to format to protect data", device)
+ 	}
+ 
++	if readOnly {
++		return fmt.Errorf("readonly device %s has no filesystem; refusing to format", device)
++	}
++
+ 	logger.Printf("No filesystem on %s, formatting as %s", device, fsType)
+ 	mkfsCmd := exec.Command("mkfs."+fsType, device)
+ 	if mkfsOut, mkfsErr := mkfsCmd.CombinedOutput(); mkfsErr != nil {
+@@ -963,9 +999,8 @@ func formatAndMount(device, mountPoint, fsType string) error {
+ 	}
+ 	logger.Printf("Formatted %s as %s", device, fsType)
+ 
+-	mountCmd2 := exec.Command("mount", "-t", fsType, device, mountPoint)
+-	if mountOut, mountErr := mountCmd2.CombinedOutput(); mountErr != nil {
+-		return fmt.Errorf("mount after format %s -> %s failed: %s: %w", device, mountPoint, strings.TrimSpace(string(mountOut)), mountErr)
++	if err := exec.Command("mount", typedArgs...).Run(); err != nil {
++		return fmt.Errorf("mount after format %s -> %s failed: %w", device, mountPoint, err)
+ 	}
+ 	logger.Printf("Mounted %s at %s (type=%s)", device, mountPoint, fsType)
+ 	return nil
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/mount_properties_test.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/mount_properties_test.go
+new file mode 100644
+index 00000000..a698bbbd
+--- /dev/null
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/mount_properties_test.go
+@@ -0,0 +1,90 @@
++// Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package interceptor
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/util"
++	pb "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/agent/protocols/grpc"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func fakeMountCommands(t *testing.T, scripts map[string]string) string {
++	t.Helper()
++	dir := t.TempDir()
++	t.Setenv("PATH", dir)
++	t.Setenv("MOUNT_ARGS", filepath.Join(dir, "mount-args"))
++	t.Setenv("MKFS_LOG", filepath.Join(dir, "mkfs-log"))
++	for name, script := range scripts {
++		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755))
++	}
++	return dir
++}
++
++func TestCreateContainerRejectsUnterminatedMountOptions(t *testing.T) {
++	dir := fakeMountCommands(t, map[string]string{
++		"mount":    "echo called > \"$MOUNT_ARGS\"; exit 1",
++		"blkid":    "exit 2",
++		"mkfs.xfs": "echo called > \"$MKFS_LOG\"",
++	})
++
++	guest := &interceptor{Redirector: &mockRedirector{}}
++	req := &pb.CreateContainerRequest{OCI: &pb.Spec{
++		Linux: &pb.Linux{},
++		Annotations: map[string]string{
++			util.CloudVolumesAnnotationKey: `{"vol-0":{"mount_point":"/data","lun":"0","device":"unused","fs_type":"xfs","options":["context=\"unfinished","ro"]}}`,
++		},
++	}}
++	_, err := guest.CreateContainer(t.Context(), req)
++	require.ErrorContains(t, err, "unterminated quote in mount options")
++	require.NoFileExists(t, filepath.Join(dir, "mount-args"))
++	require.NoFileExists(t, filepath.Join(dir, "mkfs-log"))
++}
++
++func TestFormatAndMountReadOnlyEmptyDevice(t *testing.T) {
++	dir := fakeMountCommands(t, map[string]string{
++		"mount":    "printf '%s\\n' \"$@\" > \"$MOUNT_ARGS\"; exit 1",
++		"blkid":    "exit 2",
++		"mkfs.xfs": "echo called > \"$MKFS_LOG\"",
++	})
++
++	options := "nodev,rw,ro"
++	readOnly, err := volumeMountReadOnly(options)
++	require.NoError(t, err)
++	device := filepath.Join(dir, "disk")
++	require.ErrorContains(t, formatAndMount(device, dir, "xfs", options, readOnly), "has no filesystem; refusing to format")
++	require.NoFileExists(t, filepath.Join(dir, "mkfs-log"))
++
++	args, err := os.ReadFile(filepath.Join(dir, "mount-args"))
++	require.NoError(t, err)
++	assert.Equal(t, "-t\nxfs\n-o\nnodev,rw,ro\n"+device+"\n"+dir+"\n", string(args))
++}
++
++func TestFormatAndMountExistingFilesystem(t *testing.T) {
++	for _, tc := range []struct{ name, fsType string }{
++		{"unspecified filesystem", ""},
++		{"ext4 from upstream CSI", "ext4"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := fakeMountCommands(t, map[string]string{
++				"mount":     "printf '%s\\n' \"$*\" >> \"$MOUNT_ARGS\"; [ \"$1\" != -t ]",
++				"blkid":     "echo 'TYPE=\"xfs\"'",
++				"mkfs.ext4": "echo called > \"$MKFS_LOG\"",
++			})
++			device := filepath.Join(dir, "disk")
++			mountArgs := "-o nodev,ro " + device + " " + dir + "\n"
++			require.NoError(t, formatAndMount(device, dir, tc.fsType, "nodev,ro", true),
++				"reopen the XFS volume with the detected filesystem")
++			require.NoFileExists(t, filepath.Join(dir, "mkfs-log"))
++
++			args, err := os.ReadFile(filepath.Join(dir, "mount-args"))
++			require.NoError(t, err)
++			assert.Equal(t, "-t ext4 "+mountArgs+mountArgs, string(args))
++		})
++	}
++}
+diff --git a/src/cloud-api-adaptor/pkg/util/cloud.go b/src/cloud-api-adaptor/pkg/util/cloud.go
+index 8eff2db5..85238f10 100644
+--- a/src/cloud-api-adaptor/pkg/util/cloud.go
++++ b/src/cloud-api-adaptor/pkg/util/cloud.go
+@@ -154,3 +154,4 @@ var logger = log.New(log.Writer(), "[util/cloud] ", log.LstdFlags|log.Lmsgprefix
+ 
+-type mountInfoJSON struct {
++// DirectVolumeMountInfo is the CSI-published mountInfo.json record.
++type DirectVolumeMountInfo struct {
+ 	VolumeType string            `json:"volume-type"`
+@@ -176,5 +177,6 @@ type CloudVolumeAnnotation struct {
+ 	// reported one at attach time. It takes precedence over LUN-based discovery.
+-	Device  string `json:"device,omitempty"`
+-	DiskID  string `json:"disk_id"`
+-	FSGroup string `json:"fs_group,omitempty"`
++	Device  string   `json:"device,omitempty"`
++	DiskID  string   `json:"disk_id"`
++	FSGroup string   `json:"fs_group,omitempty"`
++	Options []string `json:"options,omitempty"`
+ }
+@@ -221,3 +223,3 @@ func GetCSIVolumesForPod(annotations map[string]string) []provider.CloudVolume {
+ 
+-		var info mountInfoJSON
++		var info DirectVolumeMountInfo
+ 		if err := json.Unmarshal(data, &info); err != nil {
+-- 
+2.43.7
+

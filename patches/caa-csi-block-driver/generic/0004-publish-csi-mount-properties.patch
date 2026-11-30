@@ -1,0 +1,198 @@
+From 0fa29c8b9ee12781cfb43bd297c9b37fa017d05c Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:39:21 +0800
+Subject: [PATCH] node: publish CSI mount properties
+
+Pass the requested filesystem and ordered flags to the guest through
+mountInfo.json. Encode read-only CSI requests as the final access flag
+and keep the upstream metadata.fsGroup contract.
+
+Proposed for upstream.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/nodeserver.go      | 21 +++++++++--
+ pkg/driver/nodeserver_test.go | 70 ++++++++++++++++++++++++++++++-----
+ 2 files changed, 78 insertions(+), 13 deletions(-)
+
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index 257a77c5..d7bbaa76 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -9,9 +9,11 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
++	"maps"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -187,6 +189,10 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	if req.GetVolumeCapability() == nil {
+ 		return nil, status.Error(codes.InvalidArgument, "Volume capability missing")
+ 	}
++	mount := req.GetVolumeCapability().GetMount()
++	if mount == nil {
++		return nil, status.Error(codes.InvalidArgument, "raw block volumes are not supported")
++	}
+ 
+ 	ns.mu.Lock()
+ 	devicePath := ns.devices[volumeID]
+@@ -196,7 +202,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s not staged (no device path)", volumeID)
+ 	}
+ 
+-	attrib := req.GetVolumeContext()
++	attrib := maps.Clone(req.GetVolumeContext())
+ 	if attrib == nil {
+ 		attrib = make(map[string]string)
+ 	}
+@@ -205,15 +211,24 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	if attrib["cloud-volume-path"] == "" {
+ 		attrib["cloud-volume-path"] = devicePath
+ 	}
+-	if gid := req.GetVolumeCapability().GetMount().GetVolumeMountGroup(); gid != "" {
++	if gid := mount.GetVolumeMountGroup(); gid != "" {
+ 		attrib[fsGroupMetadataKey] = gid
+ 	}
+ 
++	options := mount.GetMountFlags()
++	mode := req.GetVolumeCapability().GetAccessMode().GetMode()
++	if req.GetReadonly() || mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY ||
++		mode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY {
++		// The final access flag takes precedence over StorageClass mount flags.
++		options = append(slices.Clone(options), "ro")
++	}
++
+ 	info := mountInfoJSON{
+ 		VolumeType: "directvol",
+ 		Device:     devicePath,
+-		FsType:     "ext4",
++		FsType:     mount.GetFsType(),
+ 		Metadata:   attrib,
++		Options:    options,
+ 	}
+ 
+ 	data, err := json.Marshal(info)
+diff --git a/pkg/driver/nodeserver_test.go b/pkg/driver/nodeserver_test.go
+index f302c437..d65bbce2 100644
+--- a/pkg/driver/nodeserver_test.go
++++ b/pkg/driver/nodeserver_test.go
+@@ -8,9 +8,12 @@ import (
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"testing"
+ 
+ 	"github.com/container-storage-interface/spec/lib/go/csi"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
+ )
+ 
+ func TestParseKataVolumeStats(t *testing.T) {
+@@ -54,20 +57,16 @@ func TestParseKataVolumeStats(t *testing.T) {
+ }
+ 
+ func TestNodePublishVolume(t *testing.T) {
+-	publish := func(t *testing.T, mount *csi.VolumeCapability_MountVolume) mountInfoJSON {
++	publish := func(t *testing.T, req *csi.NodePublishVolumeRequest) mountInfoJSON {
+ 		t.Helper()
+ 		rootDir := t.TempDir()
+ 		t.Setenv("KATA_DIRECT_VOLUME_ROOT_PATH", rootDir)
+ 		targetPath := filepath.Join(t.TempDir(), "pods", "uid", "volumes", "kubernetes.io~csi", "pvc", "mount")
+ 
+ 		ns := &nodeServer{devices: map[string]string{"vol-1": "vol-0123456789abcdef0"}}
+-		_, err := ns.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
+-			VolumeId:   "vol-1",
+-			TargetPath: targetPath,
+-			VolumeCapability: &csi.VolumeCapability{
+-				AccessType: &csi.VolumeCapability_Mount{Mount: mount},
+-			},
+-		})
++		req.VolumeId = "vol-1"
++		req.TargetPath = targetPath
++		_, err := ns.NodePublishVolume(t.Context(), req)
+ 		if err != nil {
+ 			t.Fatalf("NodePublishVolume() error = %v", err)
+ 		}
+@@ -83,19 +82,70 @@ func TestNodePublishVolume(t *testing.T) {
+ 		return info
+ 	}
+ 
++	request := func(mount *csi.VolumeCapability_MountVolume, mode csi.VolumeCapability_AccessMode_Mode) *csi.NodePublishVolumeRequest {
++		return &csi.NodePublishVolumeRequest{VolumeCapability: &csi.VolumeCapability{
++			AccessType: &csi.VolumeCapability_Mount{Mount: mount},
++			AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
++		}}
++	}
+ 	t.Run("records the pod fsGroup for the pod VM", func(t *testing.T) {
+-		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4", VolumeMountGroup: "2000"})
++		info := publish(t, request(&csi.VolumeCapability_MountVolume{VolumeMountGroup: "2000"}, csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+ 		if got := info.Metadata["fsGroup"]; got != "2000" {
+ 			t.Fatalf("metadata fsGroup = %q, want %q", got, "2000")
+ 		}
+ 	})
+ 
+ 	t.Run("omits fsGroup when the pod sets none", func(t *testing.T) {
+-		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4"})
++		info := publish(t, request(&csi.VolumeCapability_MountVolume{}, csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
+ 		if got, ok := info.Metadata["fsGroup"]; ok {
+ 			t.Fatalf("metadata fsGroup = %q, want it unset", got)
+ 		}
+ 	})
++	t.Run("preserves unspecified filesystem type", func(t *testing.T) {
++		info := publish(t, request(&csi.VolumeCapability_MountVolume{}, csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER))
++		if info.FsType != "" {
++			t.Fatalf("published fstype = %q, want unspecified", info.FsType)
++		}
++	})
++	for _, tt := range []struct {
++		name     string
++		mode     csi.VolumeCapability_AccessMode_Mode
++		readonly bool
++		options  []string
++	}{
++		{"writer", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, false, []string{"noatime", "rw"}},
++		{"explicit readonly", csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, true, []string{"noatime", "rw", "ro"}},
++		{"single-node reader", csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY, false, []string{"noatime", "rw", "ro"}},
++		{"multi-node reader", csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY, false, []string{"noatime", "rw", "ro"}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			req := request(&csi.VolumeCapability_MountVolume{FsType: "xfs", MountFlags: []string{"noatime", "rw"}}, tt.mode)
++			req.Readonly = tt.readonly
++			req.VolumeContext = map[string]string{"cloudProvider": "testcloud"}
++			info := publish(t, req)
++			if info.FsType != "xfs" || !slices.Equal(info.Options, tt.options) {
++				t.Fatalf("published fstype=%q options=%v, want xfs and %v", info.FsType, info.Options, tt.options)
++			}
++			if info.Metadata["cloudProvider"] != "testcloud" || len(req.VolumeContext) != 1 {
++				t.Fatalf("publication changed volume context: original=%v, published=%v", req.VolumeContext, info.Metadata)
++			}
++		})
++	}
++}
++
++func TestNodePublishVolumeRejectsRawBlock(t *testing.T) {
++	t.Setenv("KATA_DIRECT_VOLUME_ROOT_PATH", t.TempDir())
++	ns := &nodeServer{devices: map[string]string{"vol-1": "disk-1"}}
++	_, err := ns.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{
++		VolumeId:   "vol-1",
++		TargetPath: filepath.Join(t.TempDir(), "mount"),
++		VolumeCapability: &csi.VolumeCapability{
++			AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
++		},
++	})
++	if status.Code(err) != codes.InvalidArgument {
++		t.Fatalf("NodePublishVolume() error = %v, want InvalidArgument", err)
++	}
+ }
+ 
+ func TestNodeGetCapabilities(t *testing.T) {
+-- 
+2.43.7
+
