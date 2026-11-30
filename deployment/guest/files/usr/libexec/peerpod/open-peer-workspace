@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Open or remove one measured Peer Pod workspace mount for the forwarder."""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from workspace_volume import (
+    CDH_SOCKET, RUNTIME, SYS_BLOCK, VOLUME_RESOURCES, WorkspaceRollbackError, close_volume,
+    load_policy, matches_disk, prepare_volume,
+)
+
+MOUNT_BASE = Path('/run/cloud-volumes')
+
+
+def find_device(disk_id):
+    deadline = time.monotonic() + 180
+    while True:
+        devices = [block for block in SYS_BLOCK.iterdir() if matches_disk(block, disk_id)]
+        if len(devices) > 1:
+            raise ValueError(f'workspace disk identity {disk_id} is ambiguous')
+        if devices and (device := Path('/dev') / devices[0].name).is_block_device():
+            return device
+        if time.monotonic() >= deadline:
+            raise ValueError(f'workspace disk {disk_id} did not appear')
+        time.sleep(1)
+
+
+def report_resources(resources):
+    print(','.join(sorted(resources)), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('operation', choices=('prepare', 'cleanup'))
+    parser.add_argument('disk_id')
+    parser.add_argument('--resources')
+    args = parser.parse_args()
+    policy = load_policy()
+    if args.disk_id not in policy['disk_ids']:
+        raise ValueError('workspace disk is not bound by measured policy')
+    mapper = 'caa-' + args.disk_id
+    link = RUNTIME / mapper
+    target = MOUNT_BASE / args.disk_id
+    if args.operation == 'cleanup':
+        resources = VOLUME_RESOURCES.copy() if args.resources is None else set(args.resources.split(','))
+        try:
+            close_volume(mapper, link, target, resources)
+        finally:
+            report_resources(resources)
+        return
+
+    device = find_device(args.disk_id)
+    # CDH starts concurrently with the forwarder.
+    deadline = time.monotonic() + 150
+    while not CDH_SOCKET.is_socket():
+        if time.monotonic() >= deadline:
+            raise ValueError('workspace CDH socket did not appear')
+        time.sleep(1)
+    try:
+        with prepare_volume(device, policy, mapper, link, target, disk_id=args.disk_id) as acquired:
+            report_resources(acquired)
+    except WorkspaceRollbackError as error:
+        report_resources(error.remaining)
+        raise
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'workspace setup failed: {error}')

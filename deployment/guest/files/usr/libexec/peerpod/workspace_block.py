@@ -1,4 +1,4 @@
-"""Checks for the native workspace block device and its active mapping."""
+"""Check the workspace block device and its active mapping."""
 import os
 from pathlib import Path
 import subprocess

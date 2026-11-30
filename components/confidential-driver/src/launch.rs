@@ -67,6 +67,16 @@ impl LaunchIntent {
                 .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
         );
         for volume in spec.volumes.iter_mut().flatten() {
+            if volume
+                .persistent_volume_claim
+                .as_ref()
+                .is_some_and(|claim| claim.read_only == Some(true))
+            {
+                return Err(KubernetesDriverError::Precondition(format!(
+                    "stored workspace PVC volume '{}' has unsupported persistentVolumeClaim.readOnly=true",
+                    volume.name
+                )));
+            }
             if volume.name == "openshell-sandbox-bootstrap" {
                 volume
                     .secret

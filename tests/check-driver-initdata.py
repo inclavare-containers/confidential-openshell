@@ -18,4 +18,15 @@ for suffix, role, persistent in [('', 'workload', True), ('.ephemeral.toml', 'wo
     data = tomllib.loads(raw.decode())['data']
     result = validate(data)
     assert result['workspace-required.env'] == ('ENCRYPTED_VOLUMES_REQUIRED=' + str(persistent).lower() + '\n').encode()
+    if persistent:
+        workspace = tomllib.loads(result['workspace.toml'].decode())
+        assert workspace['gid'] == 1600
+        assert workspace['read_only'] is False
+        assert workspace['mounts']['agent'] == [
+            {'mount_point': '/sandbox', 'disk_id': 'd-workspace'},
+            {'mount_point': '/retained', 'disk_id': 'd-zretained'},
+        ]
+        assert workspace['mounts']['workspace-init'] == [
+            {'mount_point': '/mnt/openshell-workspace', 'disk_id': 'd-workspace'},
+        ]
     print(f'Rust→guest validated: {role}, persistent={persistent}')

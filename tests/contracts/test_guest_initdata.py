@@ -104,8 +104,11 @@ class GuestContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'occur together'):
             validate(data)
         data['workspace.toml'] = ('version="0.1.0"\nkey_uri="' + body['resource_uris']['workspace-key'] + '"\n'
-                                  'encryption_type="luks2"\nfilesystem_type="ext4"\nallow_initialize=true\ndisk_ids=["d-test123"]')
+                                  'encryption_type="luks2"\nfilesystem_type="ext4"\nallow_initialize=true\ndisk_ids=["d-test123"]\ngid=1600')
         self.assertEqual(validate(data)['workspace-required.env'], b'ENCRYPTED_VOLUMES_REQUIRED=true\n')
+        data['workspace.toml'] = data['workspace.toml'].removesuffix('\ngid=1600')
+        with self.assertRaisesRegex(ValueError, 'invalid measured workspace'):
+            validate(data)
         data['workspace.toml'] = 'version="0.1.0"\nkey_uri="kbs:///default/workspace/wrong"'
         with self.assertRaisesRegex(ValueError, 'invalid measured workspace'):
             validate(data)

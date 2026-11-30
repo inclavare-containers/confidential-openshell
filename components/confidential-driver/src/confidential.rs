@@ -179,12 +179,16 @@ impl GuestInitdata {
             }
             let mut config = json!({
                 "version": "0.1.0", "key_uri": uri, "allow_initialize": allow_workspace_initialize,
-                "encryption_type": "luks2", "filesystem_type": "ext4",
+                "encryption_type": "luks2", "filesystem_type": "ext4", "read_only": false,
             });
             if let Some((uid, gid)) = native_workspace_owner {
                 config["uid"] = json!(uid);
                 config["gid"] = json!(gid);
             } else {
+                let launch = store
+                    .load_launch(sandbox_id, namespace, sandbox_resource_uid)
+                    .map_err(|error| format!("read trusted workspace launch: {error}"))?;
+                config["gid"] = json!(launch.agent_gid);
                 let disk_ids = store
                     .workspace_disk_ids(namespace, sandbox_resource_uid)
                     .map_err(|error| format!("read measured workspace disk binding: {error}"))?;
@@ -366,15 +370,26 @@ mod tests {
             last_update: None, updated_environment: None,
             sandbox_id: "sandbox-1".into(), namespace: "sandbox".into(), sandbox_cr_uid: "cr-uid-1".into(),
             sandbox_name: "test".into(), main_process_spec: "test".into(), log_level: "info".into(),
-            agent_uid: 1000, agent_gid: 1000, volume_claim_templates: serde_json::Value::Null,
+            agent_uid: 1000, agent_gid: 1600, volume_claim_templates: serde_json::Value::Null,
             workload: serde_json::from_value(serde_json::json!({"apiVersion":"v1", "kind":"Pod",
                 "spec":{"containers":[{"name":"agent", "image":"approved",
-                    "volumeMounts":[{"name":"workspace", "mountPath":"/sandbox"}]}],
+                    "volumeMounts":[{"name":"workspace", "mountPath":"/sandbox"},
+                        {"name":"retained", "mountPath":"/retained", "readOnly":true}]}],
                     "initContainers":[{"name":"workspace-init", "image":"approved",
                     "volumeMounts":[{"name":"workspace", "mountPath":"/mnt/openshell-workspace"}]}],
                     "securityContext":{"fsGroup":1000},
-                    "volumes":[{"name":"workspace", "persistentVolumeClaim":{"claimName":"workspace-pvc"}}]}})).unwrap(),
+                    "volumes":[{"name":"workspace", "persistentVolumeClaim":{"claimName":"workspace-pvc"}},
+                        {"name":"retained", "persistentVolumeClaim":{"claimName":"retained-pvc"}}]}})).unwrap(),
         }).unwrap();
+        store
+            .record_workspace_volume(
+                "sandbox",
+                "cr-uid-1",
+                "retained-pvc",
+                Some("retained-pv-uid"),
+                Some("d-zretained"),
+            )
+            .unwrap();
         let workspace_uri = store
             .plan_workspace_key("sandbox", "cr-uid-1")
             .expect("plan key")
@@ -401,7 +416,7 @@ mod tests {
                 WORKLOAD_KEYS,
                 Some(&workspace_uri),
                 true,
-                workload_policy.as_deref(),
+                workload_policy.as_deref().or(Some("package agent_policy")),
                 None,
             )
             .expect("render workload");
@@ -416,6 +431,10 @@ mod tests {
             Some("d-workspace")
         );
         assert_eq!(workspace["key_uri"].as_str(), Some(workspace_uri.as_str()));
+        assert_eq!(workspace["gid"].as_integer(), Some(1600));
+        assert_eq!(workspace["read_only"].as_bool(), Some(false));
+        let mounts = workspace["mounts"]["agent"].as_array().unwrap();
+        assert_eq!(mounts[1]["disk_id"].as_str(), Some("d-zretained"));
         let native = source
             .render(
                 &store,
@@ -440,6 +459,7 @@ mod tests {
         .unwrap();
         assert_eq!(native["uid"].as_integer(), Some(1500));
         assert_eq!(native["gid"].as_integer(), Some(1600));
+        assert_eq!(native["read_only"].as_bool(), Some(false));
         assert!(native.get("disk_ids").is_none());
         assert!(native.get("mounts").is_none());
         assert!(

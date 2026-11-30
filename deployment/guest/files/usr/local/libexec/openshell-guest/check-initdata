@@ -109,8 +109,7 @@ def main():
         if persistent:
             policy = tomllib.loads(policy_text)
             if native:
-                valid_binding = all(type(policy.get(field)) is int and 0 <= policy[field] < 2**32 - 1
-                                    for field in ("uid", "gid"))
+                valid_binding = type(policy.get("uid")) is int and 0 <= policy["uid"] < 2**32 - 1
             else:
                 disks = policy.get("disk_ids")
                 valid_binding = (isinstance(disks, list) and bool(disks) and
@@ -121,6 +120,7 @@ def main():
                 policy.get("encryption_type") != "luks2" or
                 policy.get("filesystem_type") != "ext4" or
                 not isinstance(policy.get("allow_initialize"), bool) or
+                type(policy.get("gid")) is not int or not 0 <= policy["gid"] < 2**32 - 1 or
                 not valid_binding):
                 raise ValueError("invalid measured workspace configuration")
             workspace_path = PARENT / "workspace.toml"

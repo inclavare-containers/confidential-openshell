@@ -589,6 +589,11 @@ fn validate_kubernetes_driver_volumes(
             &volume.persistent_volume_claim.claim_name,
             "volumes[].persistent_volume_claim.claim_name",
         )?;
+        if volume.persistent_volume_claim.read_only {
+            return Err(format!(
+                "workspace PVC volume '{name}' does not support persistent_volume_claim.read_only=true and requires explicit read_only=false"
+            ));
+        }
     }
     Ok(())
 }
@@ -597,26 +602,15 @@ fn validate_kubernetes_driver_volume_mounts(
     volumes: &[KubernetesDriverVolumeConfig],
     volume_mounts: &[KubernetesDriverVolumeMountConfig],
 ) -> Result<(), String> {
-    let mut volume_read_only = BTreeMap::new();
-    for volume in volumes {
-        volume_read_only.insert(
-            volume.name.as_str(),
-            volume.persistent_volume_claim.read_only,
-        );
-    }
+    let volume_names: HashSet<_> = volumes.iter().map(|volume| volume.name.as_str()).collect();
 
     let mut mount_paths = HashSet::new();
     for mount in volume_mounts {
         validate_kubernetes_dns1123_label(&mount.name, "containers.agent.volume_mounts[].name")?;
         let volume_name = mount.name.as_str();
-        let Some(volume_is_read_only) = volume_read_only.get(volume_name) else {
+        if !volume_names.contains(volume_name) {
             return Err(format!(
                 "volume mount references unknown kubernetes driver_config volume '{volume_name}'"
-            ));
-        };
-        if *volume_is_read_only && !mount.read_only {
-            return Err(format!(
-                "volume mount '{volume_name}' cannot set read_only=false because the PVC volume is read_only=true"
             ));
         }
 
@@ -12818,11 +12812,11 @@ mod tests {
                 "volumes": [
                     {
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "pvc-a"}
+                        "persistent_volume_claim": {"claim_name": "pvc-a", "read_only": false}
                     },
                     {
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "pvc-b"}
+                        "persistent_volume_claim": {"claim_name": "pvc-b", "read_only": false}
                     }
                 ]
             }))),
@@ -12840,7 +12834,7 @@ mod tests {
             driver_config: Some(json_struct(serde_json::json!({
                 "volumes": [{
                     "name": "user-data",
-                    "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                    "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                 }],
                 "containers": {
                     "agent": {
@@ -12871,7 +12865,7 @@ mod tests {
             driver_config: Some(json_struct(serde_json::json!({
                 "volumes": [{
                     "name": "user-data",
-                    "persistent_volume_claim": {"claim_name": "pvc.user-data.123"}
+                    "persistent_volume_claim": {"claim_name": "pvc.user-data.123", "read_only": false}
                 }]
             }))),
             ..SandboxTemplate::default()
@@ -12894,7 +12888,7 @@ mod tests {
                 serde_json::json!({
                     "volumes": [{
                         "name": "User_Data",
-                        "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                        "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                     }]
                 }),
             ),
@@ -12903,7 +12897,7 @@ mod tests {
                 serde_json::json!({
                     "volumes": [{
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "Pvc_User_Data"}
+                        "persistent_volume_claim": {"claim_name": "Pvc_User_Data", "read_only": false}
                     }]
                 }),
             ),
@@ -12927,7 +12921,7 @@ mod tests {
             driver_config: Some(json_struct(serde_json::json!({
                 "volumes": [{
                     "name": "known-data",
-                    "persistent_volume_claim": {"claim_name": "pvc-known"}
+                    "persistent_volume_claim": {"claim_name": "pvc-known", "read_only": false}
                 }],
                 "containers": {
                     "agent": {
@@ -12960,7 +12954,7 @@ mod tests {
                 driver_config: Some(json_struct(serde_json::json!({
                     "volumes": [{
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                        "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                     }],
                     "containers": {
                         "agent": {
@@ -12989,7 +12983,7 @@ mod tests {
                 driver_config: Some(json_struct(serde_json::json!({
                     "volumes": [{
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                        "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                     }],
                     "containers": {
                         "agent": {
@@ -13017,7 +13011,7 @@ mod tests {
                 driver_config: Some(json_struct(serde_json::json!({
                     "volumes": [{
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                        "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                     }],
                     "containers": {
                         "agent": {
@@ -13044,7 +13038,7 @@ mod tests {
                 driver_config: Some(json_struct(serde_json::json!({
                     "volumes": [{
                         "name": "user-data",
-                        "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                        "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                     }],
                     "containers": {
                         "agent": {
@@ -13068,12 +13062,12 @@ mod tests {
     }
 
     #[test]
-    fn driver_config_defaults_pvc_mounts_to_read_only() {
+    fn driver_config_defaults_to_a_read_only_bind_on_a_writable_pvc() {
         let template = SandboxTemplate {
             driver_config: Some(json_struct(serde_json::json!({
                 "volumes": [{
                     "name": "user-data",
-                    "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                    "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                 }],
                 "containers": {
                     "agent": {
@@ -13102,7 +13096,7 @@ mod tests {
             .iter()
             .find(|volume| volume["name"] == "user-data")
             .expect("user volume should exist");
-        assert_eq!(volume["persistentVolumeClaim"]["readOnly"], true);
+        assert_eq!(volume["persistentVolumeClaim"]["readOnly"], false);
 
         let mount = pod_template["spec"]["containers"][0]["volumeMounts"]
             .as_array()
@@ -13114,32 +13108,33 @@ mod tests {
     }
 
     #[test]
-    fn driver_config_rejects_read_write_mount_for_read_only_pvc_volume() {
-        let template = SandboxTemplate {
-            driver_config: Some(json_struct(serde_json::json!({
-                "volumes": [{
-                    "name": "user-data",
-                    "persistent_volume_claim": {
-                        "claim_name": "pvc-user-data",
-                        "read_only": true
+    fn driver_config_requires_explicit_read_write_pvc_even_with_read_only_bind() {
+        for claim in [
+            serde_json::json!({"claim_name": "pvc-user-data"}),
+            serde_json::json!({"claim_name": "pvc-user-data", "read_only": true}),
+        ] {
+            let template = SandboxTemplate {
+                driver_config: Some(json_struct(serde_json::json!({
+                    "volumes": [{
+                        "name": "user-data",
+                        "persistent_volume_claim": claim
+                    }],
+                    "containers": {
+                        "agent": {
+                            "volume_mounts": [{
+                                "name": "user-data",
+                                "mount_path": "/sandbox/.openshell/workspace",
+                                "read_only": true
+                            }]
+                        }
                     }
-                }],
-                "containers": {
-                    "agent": {
-                        "volume_mounts": [{
-                            "name": "user-data",
-                            "mount_path": "/sandbox/.openshell/workspace",
-                            "read_only": false
-                        }]
-                    }
-                }
-            }))),
-            ..SandboxTemplate::default()
-        };
+                }))),
+                ..SandboxTemplate::default()
+            };
 
-        let err = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
-
-        assert!(err.contains("cannot set read_only=false"));
+            let err = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
+            assert!(err.contains("requires explicit read_only=false"));
+        }
     }
 
     #[test]
@@ -13159,7 +13154,7 @@ mod tests {
                 driver_config: Some(json_struct(serde_json::json!({
                     "volumes": [{
                         "name": volume_name,
-                        "persistent_volume_claim": {"claim_name": "pvc-user-data"}
+                        "persistent_volume_claim": {"claim_name": "pvc-user-data", "read_only": false}
                     }]
                 }))),
                 ..SandboxTemplate::default()
@@ -16159,7 +16154,7 @@ mod tests {
                         "name": "user-data",
                         "persistent_volume_claim": {
                             "claim_name": "pvc-user-data",
-                            "read_only": true
+                            "read_only": false
                         }
                     }],
                     "containers": {"agent": {"volume_mounts": [{

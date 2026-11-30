@@ -1,0 +1,850 @@
+From f4c3c3007e5dd90ac7e622e61e27372078e3f7aa Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 17:09:50 +0800
+Subject: [PATCH] forwarder: prepare measured workspaces with the guest helper
+
+Authorize the complete measured disk and target bindings before any disk
+operation, and use the guest opener for the fixed workspace filesystem.
+Apply the trusted GID with the ordinary fsGroup implementation. Keep
+prepared disks with the sandbox so concurrent containers can share one
+mapper and teardown can reach the agent while CreateContainer is blocked.
+
+Downstream integration for the OpenShell workspace guest helper.
+Related to guest-components #1648 and #1715.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../cmd/agent-protocol-forwarder/main.go      |   5 +-
+ .../pkg/forwarder/interceptor/interceptor.go  |  45 +-
+ .../pkg/forwarder/interceptor/workspace.go    | 209 ++++++++
+ .../forwarder/interceptor/workspace_test.go   | 493 ++++++++++++++++++
+ 4 files changed, 747 insertions(+), 5 deletions(-)
+ create mode 100644 src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace.go
+ create mode 100644 src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace_test.go
+
+diff --git a/src/cloud-api-adaptor/cmd/agent-protocol-forwarder/main.go b/src/cloud-api-adaptor/cmd/agent-protocol-forwarder/main.go
+index 9b1715ef..8e4d9ca6 100644
+--- a/src/cloud-api-adaptor/cmd/agent-protocol-forwarder/main.go
++++ b/src/cloud-api-adaptor/cmd/agent-protocol-forwarder/main.go
+@@ -81,7 +81,10 @@ func (cfg *Config) Setup() (cmd.Starter, error) {
+ 		cfg.tlsConfig = &tlsConfig
+ 	}
+ 
+-	interceptor := interceptor.NewInterceptor(cfg.kataAgentSocketPath, cfg.podNamespace, cfg.daemonConfig.CloudProvider)
++	interceptor := interceptor.NewInterceptorWithEncryptedVolumes(
++		cfg.kataAgentSocketPath, cfg.podNamespace, cfg.daemonConfig.CloudProvider,
++		os.Getenv("ENCRYPTED_VOLUMES_REQUIRED") == "true",
++	)
+ 
+ 	podNode := podnetwork.NewPodNode(cfg.podNamespace, cfg.HostInterface, cfg.daemonConfig.PodNetwork)
+ 
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+index 268cfa6f..fdb34228 100644
+--- a/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go
+@@ -61,6 +61,7 @@ type interceptor struct {
+ 	nsPath          string
+ 	cloudProvider   string
+ 	cloudMountPaths []string
++	workspace       *measuredWorkspace
+ }
+ 
+ // unmountCloudVolumes unmounts all cloud volume mount points in reverse order.
+@@ -108,6 +109,10 @@ func dial(ctx context.Context, agentSocket string) (net.Conn, error) {
+ // cloud-api-adaptor provider name; leave it empty to detect the cloud from
+ // device paths when locating attached volumes.
+ func NewInterceptor(agentSocket, nsPath, cloudProvider string) Interceptor {
++	return NewInterceptorWithEncryptedVolumes(agentSocket, nsPath, cloudProvider, false)
++}
++
++func NewInterceptorWithEncryptedVolumes(agentSocket, nsPath, cloudProvider string, required bool) Interceptor {
+ 
+ 	agentDialer := func(ctx context.Context) (net.Conn, error) {
+ 		return dial(ctx, agentSocket)
+@@ -115,11 +120,20 @@ func NewInterceptor(agentSocket, nsPath, cloudProvider string) Interceptor {
+ 
+ 	redirector := agentproto.NewRedirector(agentDialer)
+ 
+-	return &interceptor{
++	i := &interceptor{
+ 		Redirector:    redirector,
+ 		nsPath:        nsPath,
+ 		cloudProvider: cloudProvider,
+ 	}
++	if required {
++		i.workspace = &measuredWorkspace{
++			policyPath: "/run/peerpod/workspace.toml",
++			helper:     runWorkspaceHelper,
++			ownership:  setVolumeOwnership,
++			disks:      make(map[string]workspaceDisk),
++		}
++	}
++	return i
+ }
+ 
+ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContainerRequest) (*emptypb.Empty, error) {
+@@ -139,7 +153,11 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 
+ 	// Handle cloud volumes: detect device, format if needed, mount, and
+ 	// bind-mount into the container's mount namespace.
+-	if cvJSON, ok := req.OCI.Annotations[util.CloudVolumesAnnotationKey]; ok && cvJSON != "" {
++	if cvJSON := req.OCI.Annotations[util.CloudVolumesAnnotationKey]; i.workspace != nil {
++		if err := i.workspace.prepare(ctx, req, cvJSON); err != nil {
++			return nil, err
++		}
++	} else if cvJSON != "" {
+ 		var cloudVolumes map[string]util.CloudVolumeAnnotation
+ 		if err := json.Unmarshal([]byte(cvJSON), &cloudVolumes); err != nil {
+ 			return nil, fmt.Errorf("corrupt cloud_volumes annotation (pod would start without volumes): %w", err)
+@@ -248,6 +266,9 @@ func (i *interceptor) CreateContainer(ctx context.Context, req *pb.CreateContain
+ 	volumeTargetPathSlice := strings.Split(volumeTargetPath, ",")
+ 	if len(req.OCI.Mounts) > 0 {
+ 		for _, m := range req.OCI.Mounts {
++			if i.workspace != nil && strings.HasPrefix(m.Source, cloudVolumeMountBase+"/") {
++				continue // Workspace mount paths are managed by the guest helper.
++			}
+ 			if _, err := os.Stat(m.Source); os.IsNotExist(err) && m.Type == "bind" {
+ 				logger.Printf("mount source %s doesn't exist, try to create", m.Source)
+ 				if err = os.MkdirAll(m.Source, os.ModePerm); err != nil {
+@@ -469,9 +490,25 @@ func (i *interceptor) DestroySandbox(ctx context.Context, req *pb.DestroySandbox
+ 
+ 	logger.Printf("DestroySandbox")
+ 
+-	i.unmountCloudVolumes()
++	var res *emptypb.Empty
++	var err error
++	if i.workspace != nil {
++		i.workspace.destroyMu.Lock()
++		defer i.workspace.destroyMu.Unlock()
+ 
+-	res, err := i.Redirector.DestroySandbox(ctx, req)
++		if i.workspace.startDestroy() {
++			res, err = i.Redirector.DestroySandbox(ctx, req)
++			if err != nil {
++				return res, err
++			}
++		} else {
++			res = &emptypb.Empty{}
++		}
++		err = i.workspace.finishDestroy()
++	} else {
++		i.unmountCloudVolumes()
++		res, err = i.Redirector.DestroySandbox(ctx, req)
++	}
+ 
+ 	if err != nil {
+ 		logger.Printf("DestroySandbox failed with error: %v", err)
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace.go
+new file mode 100644
+index 00000000..94e06d42
+--- /dev/null
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace.go
+@@ -0,0 +1,209 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package interceptor
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++
++	pb "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/agent/protocols/grpc"
++	toml "github.com/pelletier/go-toml/v2"
++)
++
++const workspaceHelper = "/usr/libexec/peerpod/open-peer-workspace"
++
++type workspaceBinding struct {
++	MountPoint string `toml:"mount_point"`
++	DiskID     string `toml:"disk_id"`
++}
++
++type workspacePolicy struct {
++	GID     uint32                        `toml:"gid"`
++	DiskIDs []string                      `toml:"disk_ids"`
++	Mounts  map[string][]workspaceBinding `toml:"mounts"`
++}
++
++type workspaceDisk struct {
++	acquired string // Resources still owned by the current preparation
++	ready    bool
++}
++
++type measuredWorkspace struct {
++	policyPath string
++	helper     func(operation, diskID string, options ...string) (string, error)
++	ownership  func(path string, gid uint32) error
++
++	destroyMu    sync.Mutex
++	workspaceMu  sync.Mutex
++	disks        map[string]workspaceDisk
++	closing      bool
++	agentStopped bool
++}
++
++func runWorkspaceHelper(operation, diskID string, options ...string) (string, error) {
++	args := append([]string{operation, diskID}, options...)
++	// Let preparation or cleanup finish even when a container RPC is canceled.
++	// Killing the helper could leave its mount or cryptsetup command in flight.
++	var stderr bytes.Buffer
++	command := exec.Command(workspaceHelper, args...)
++	command.Stderr = &stderr
++	output, err := command.Output()
++	resources := strings.TrimSpace(string(output))
++	if err != nil {
++		return resources, fmt.Errorf("%s workspace disk %s: %w: %s", operation, diskID, err, strings.TrimSpace(stderr.String()))
++	}
++	return resources, nil
++}
++
++func (p workspacePolicy) authorize(req *pb.CreateContainerRequest, encoded string) ([]workspaceBinding, []*pb.Mount, error) {
++	// Decode only the locator fields. Host mount properties have no effect here.
++	var hints map[string]struct {
++		MountPoint string `json:"mount_point"`
++		DiskID     string `json:"disk_id"`
++	}
++	if encoded != "" {
++		if err := json.Unmarshal([]byte(encoded), &hints); err != nil {
++			return nil, nil, fmt.Errorf("parse cloud_volumes annotation: %w", err)
++		}
++	}
++	container := req.OCI.Annotations["io.kubernetes.cri.container-name"]
++	expected := p.Mounts[container]
++	if len(expected) != len(hints) {
++		return nil, nil, fmt.Errorf("container %q requires %d workspace mounts, got %d", container, len(expected), len(hints))
++	}
++	targets := make(map[string]string, len(hints))
++	for _, hint := range hints {
++		targets[hint.MountPoint] = hint.DiskID
++	}
++
++	mounts := make([]*pb.Mount, 0, len(expected))
++	for _, binding := range expected {
++		if targets[binding.MountPoint] != binding.DiskID || !slices.Contains(p.DiskIDs, binding.DiskID) {
++			return nil, nil, fmt.Errorf("workspace mount %q differs from measured policy", binding.MountPoint)
++		}
++		var mount *pb.Mount
++		for _, candidate := range req.OCI.Mounts {
++			if candidate.Destination == binding.MountPoint {
++				if mount != nil {
++					return nil, nil, fmt.Errorf("duplicate OCI workspace mount %q", binding.MountPoint)
++				}
++				mount = candidate
++			}
++		}
++		if mount == nil {
++			return nil, nil, fmt.Errorf("missing OCI workspace mount %q", binding.MountPoint)
++		}
++		mounts = append(mounts, mount)
++	}
++	return expected, mounts, nil
++}
++
++func (w *measuredWorkspace) prepare(ctx context.Context, req *pb.CreateContainerRequest, encoded string) error {
++	// check-initdata verifies and materializes this file before APF starts.
++	raw, err := os.ReadFile(w.policyPath)
++	if err != nil {
++		return err
++	}
++	var policy workspacePolicy
++	if err := toml.Unmarshal(raw, &policy); err != nil {
++		return fmt.Errorf("parse workspace.toml: %w", err)
++	}
++	bindings, mounts, err := policy.authorize(req, encoded)
++	if err != nil {
++		return err
++	}
++
++	w.workspaceMu.Lock()
++	defer w.workspaceMu.Unlock()
++	if w.closing {
++		return errors.New("workspace sandbox is closing")
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	var acquired []string
++	for _, binding := range bindings {
++		id := binding.DiskID
++		if disk, tracked := w.disks[id]; disk.ready {
++			continue
++		} else if tracked {
++			if err := w.cleanup([]string{id}, true); err != nil {
++				return errors.Join(err, w.cleanup(acquired, true))
++			}
++		}
++		resources, err := w.helper("prepare", id)
++		if err != nil {
++			if resources != "" {
++				// The helper already tried to roll back; keep only what remains.
++				w.disks[id] = workspaceDisk{acquired: resources}
++			}
++			return errors.Join(err, w.cleanup(acquired, true))
++		}
++		acquired = append(acquired, id)
++		w.disks[id] = workspaceDisk{acquired: resources}
++		if err := w.ownership(filepath.Join(cloudVolumeMountBase, id), policy.GID); err != nil {
++			return errors.Join(err, w.cleanup(acquired, true))
++		}
++		w.disks[id] = workspaceDisk{acquired: resources, ready: true}
++	}
++	for index, mount := range mounts {
++		mount.Source = filepath.Join(cloudVolumeMountBase, bindings[index].DiskID)
++		mount.Type = "bind"
++	}
++	return nil
++}
++
++func (w *measuredWorkspace) cleanup(disks []string, rollback bool) error {
++	var errs []error
++	for _, id := range slices.Backward(disks) {
++		disk := w.disks[id]
++		var options []string
++		if rollback || !disk.ready {
++			if disk.acquired == "" {
++				delete(w.disks, id)
++				continue
++			}
++			options = []string{"--resources", disk.acquired}
++			disk.ready = false
++		}
++		remaining, err := w.helper("cleanup", id, options...)
++		if err != nil {
++			if remaining != "" {
++				disk = workspaceDisk{acquired: remaining}
++			}
++			w.disks[id] = disk
++			errs = append(errs, err)
++			continue
++		}
++		delete(w.disks, id)
++	}
++	return errors.Join(errs...)
++}
++
++func (w *measuredWorkspace) startDestroy() bool {
++	w.workspaceMu.Lock()
++	defer w.workspaceMu.Unlock()
++	w.closing = true
++	return !w.agentStopped
++}
++
++func (w *measuredWorkspace) finishDestroy() error {
++	w.workspaceMu.Lock()
++	defer w.workspaceMu.Unlock()
++	w.agentStopped = true
++	disks := make([]string, 0, len(w.disks))
++	for id := range w.disks {
++		disks = append(disks, id)
++	}
++	return w.cleanup(disks, false)
++}
+diff --git a/src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace_test.go b/src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace_test.go
+new file mode 100644
+index 00000000..edb69e52
+--- /dev/null
++++ b/src/cloud-api-adaptor/pkg/forwarder/interceptor/workspace_test.go
+@@ -0,0 +1,493 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package interceptor
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++
++	pb "github.com/kata-containers/kata-containers/src/runtime/virtcontainers/pkg/agent/protocols/grpc"
++	"google.golang.org/protobuf/types/known/emptypb"
++
++	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-api-adaptor/pkg/util"
++)
++
++const measuredPolicy = `
++gid = 1600
++disk_ids = ["d-shared", "d-retained", "d-broken"]
++[mounts]
++seed = [{mount_point = "/seed", disk_id = "d-shared"}]
++agent = [{mount_point = "/sandbox", disk_id = "d-shared"}]
++both = [
++  {mount_point = "/sandbox", disk_id = "d-shared"},
++  {mount_point = "/retained", disk_id = "d-retained"},
++  {mount_point = "/broken", disk_id = "d-broken"},
++]
++bootstrap = []
++`
++
++type workspaceRedirector struct {
++	Interceptor
++	create  func(*pb.CreateContainerRequest) error
++	destroy func() error
++}
++
++func (r workspaceRedirector) CreateContainer(_ context.Context, req *pb.CreateContainerRequest) (*emptypb.Empty, error) {
++	return &emptypb.Empty{}, r.create(req)
++}
++
++func (r workspaceRedirector) DestroySandbox(context.Context, *pb.DestroySandboxRequest) (*emptypb.Empty, error) {
++	return &emptypb.Empty{}, r.destroy()
++}
++
++type workspaceAction struct {
++	operation string
++	disk      string
++	resources string
++	gid       uint32
++}
++
++func newWorkspaceTest(t *testing.T, redirector workspaceRedirector) (*interceptor, chan workspaceAction) {
++	t.Helper()
++	policy := filepath.Join(t.TempDir(), "workspace.toml")
++	if err := os.WriteFile(policy, []byte(measuredPolicy), 0o400); err != nil {
++		t.Fatal(err)
++	}
++	actions := make(chan workspaceAction, 32)
++	return &interceptor{
++		Redirector: redirector,
++		workspace: &measuredWorkspace{
++			policyPath: policy,
++			disks:      make(map[string]workspaceDisk),
++			helper: func(operation, disk string, options ...string) (string, error) {
++				action := workspaceAction{operation: operation, disk: disk}
++				if len(options) > 0 {
++					action.resources = options[1]
++				}
++				actions <- action
++				if operation == "prepare" {
++					return "directory,link,mapper,mount", nil
++				}
++				return "", nil
++			},
++			ownership: func(path string, gid uint32) error {
++				actions <- workspaceAction{operation: "ownership", disk: filepath.Base(path), gid: gid}
++				return nil
++			},
++		},
++	}, actions
++}
++
++func workspaceRequest(container, hints string, mounts ...*pb.Mount) *pb.CreateContainerRequest {
++	return &pb.CreateContainerRequest{
++		ContainerId: container,
++		OCI: &pb.Spec{
++			Linux: &pb.Linux{},
++			Annotations: map[string]string{
++				"io.kubernetes.cri.container-name": container,
++				util.CloudVolumesAnnotationKey:     hints,
++			},
++			Mounts: mounts,
++		},
++	}
++}
++
++func workspaceMountAt(target string, options ...string) *pb.Mount {
++	return &pb.Mount{Type: "direct", Source: "/host/source", Destination: target, Options: options}
++}
++
++func expectWorkspaceActions(t *testing.T, actions chan workspaceAction, expected ...workspaceAction) {
++	t.Helper()
++	var actual []workspaceAction
++	for len(actions) > 0 {
++		actual = append(actual, <-actions)
++	}
++	if !reflect.DeepEqual(actual, expected) {
++		t.Fatalf("workspace actions: got %+v, want %+v", actual, expected)
++	}
++}
++
++func receiveWorkspace[T any](t *testing.T, ch <-chan T) T {
++	t.Helper()
++	select {
++	case value := <-ch:
++		return value
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for workspace RPC")
++		var zero T
++		return zero
++	}
++}
++
++func TestMeasuredWorkspaceSharesDiskAndIgnoresHostMountProperties(t *testing.T) {
++	forwarded := make(chan *pb.CreateContainerRequest, 2)
++	seedRelease := make(chan struct{})
++	i, actions := newWorkspaceTest(t, workspaceRedirector{
++		create: func(req *pb.CreateContainerRequest) error {
++			forwarded <- req
++			if req.ContainerId == "seed" {
++				<-seedRelease
++			}
++			return nil
++		},
++	})
++	defer close(seedRelease)
++
++	seed := workspaceRequest("seed",
++		`{"a":{"mount_point":"/seed","disk_id":"d-shared","fs_group":{"bad":"type"},"options":true,"readonly":true}}`,
++		workspaceMountAt("/seed", "rbind", "rw"))
++	agent := workspaceRequest("agent",
++		`{"b":{"mount_point":"/sandbox","disk_id":"d-shared","fs_group":"888","options":["ro","suid","x"],"readonly":false,"fs_type":"xfs"}}`,
++		workspaceMountAt("/sandbox", "rbind", "ro"))
++	for _, req := range []*pb.CreateContainerRequest{seed, agent} {
++		done := make(chan error, 1)
++		go func() {
++			_, err := i.CreateContainer(context.Background(), req)
++			done <- err
++		}()
++		if receiveWorkspace(t, forwarded) != req {
++			t.Fatal("forwarded a different container request")
++		}
++		if req == agent {
++			if err := receiveWorkspace(t, done); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if !reflect.DeepEqual(seed.OCI.Mounts[0], &pb.Mount{
++		Type: "bind", Source: "/run/cloud-volumes/d-shared", Destination: "/seed", Options: []string{"rbind", "rw"},
++	}) || !reflect.DeepEqual(agent.OCI.Mounts[0], &pb.Mount{
++		Type: "bind", Source: "/run/cloud-volumes/d-shared", Destination: "/sandbox", Options: []string{"rbind", "ro"},
++	}) {
++		t.Fatalf("unexpected workspace binds: %v, %v", seed.OCI.Mounts, agent.OCI.Mounts)
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "ownership", disk: "d-shared", gid: 1600})
++}
++
++func TestMeasuredWorkspaceRejectsIncompleteBindingsBeforePrepare(t *testing.T) {
++	i, actions := newWorkspaceTest(t, workspaceRedirector{
++		create: func(*pb.CreateContainerRequest) error { return nil },
++	})
++	if _, err := i.CreateContainer(context.Background(), workspaceRequest("bootstrap", "")); err != nil {
++		t.Fatal(err)
++	}
++	for _, req := range []*pb.CreateContainerRequest{
++		workspaceRequest("agent", "", workspaceMountAt("/sandbox")),
++		workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-retained"}}`, workspaceMountAt("/sandbox")),
++		workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`),
++		workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`, workspaceMountAt("/sandbox"), workspaceMountAt("/sandbox")),
++		workspaceRequest("both", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`, workspaceMountAt("/sandbox")),
++	} {
++		if _, err := i.CreateContainer(context.Background(), req); err == nil {
++			t.Fatalf("accepted incomplete workspace request: %v", req)
++		}
++	}
++	expectWorkspaceActions(t, actions)
++}
++
++func TestMeasuredWorkspaceDestroyDoesNotWaitForCreateRPC(t *testing.T) {
++	createEntered := make(chan struct{})
++	destroyEntered := make(chan struct{})
++	finishCreate := make(chan struct{}, 1)
++	finishDestroy := make(chan struct{}, 1)
++	createFailed := errors.New("agent stopped during create")
++	i, actions := newWorkspaceTest(t, workspaceRedirector{
++		create: func(*pb.CreateContainerRequest) error {
++			close(createEntered)
++			<-finishCreate
++			return createFailed
++		},
++		destroy: func() error {
++			close(destroyEntered)
++			<-finishDestroy
++			return nil
++		},
++	})
++	defer close(finishCreate)
++	defer close(finishDestroy)
++	create := func() error {
++		req := workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`, workspaceMountAt("/sandbox"))
++		_, err := i.CreateContainer(context.Background(), req)
++		return err
++	}
++	created := make(chan error, 1)
++	go func() { created <- create() }()
++	receiveWorkspace(t, createEntered)
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "ownership", disk: "d-shared", gid: 1600})
++
++	destroyed := make(chan error, 1)
++	go func() {
++		_, err := i.DestroySandbox(context.Background(), &pb.DestroySandboxRequest{})
++		destroyed <- err
++	}()
++	receiveWorkspace(t, destroyEntered)
++	if err := create(); err == nil {
++		t.Fatal("accepted a new workspace preparation during destroy")
++	}
++	expectWorkspaceActions(t, actions)
++	finishDestroy <- struct{}{}
++	if err := receiveWorkspace(t, destroyed); err != nil {
++		t.Fatal(err)
++	}
++	expectWorkspaceActions(t, actions, workspaceAction{operation: "cleanup", disk: "d-shared"})
++	finishCreate <- struct{}{}
++	if err := receiveWorkspace(t, created); !errors.Is(err, createFailed) {
++		t.Fatalf("got %v, want %v", err, createFailed)
++	}
++	expectWorkspaceActions(t, actions)
++}
++
++func TestMeasuredWorkspaceConcurrentDestroyForwardsOnce(t *testing.T) {
++	entered := make(chan struct{}, 2)
++	release := make(chan struct{})
++	i, actions := newWorkspaceTest(t, workspaceRedirector{
++		create: func(*pb.CreateContainerRequest) error { return nil },
++		destroy: func() error {
++			entered <- struct{}{}
++			<-release
++			return nil
++		},
++	})
++	defer close(release)
++	req := workspaceRequest("seed", `{"a":{"mount_point":"/seed","disk_id":"d-shared"}}`, workspaceMountAt("/seed"))
++	if _, err := i.CreateContainer(context.Background(), req); err != nil {
++		t.Fatal(err)
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "ownership", disk: "d-shared", gid: 1600})
++
++	destroyed := make(chan error, 2)
++	destroy := func() {
++		_, err := i.DestroySandbox(context.Background(), &pb.DestroySandboxRequest{})
++		destroyed <- err
++	}
++	go destroy()
++	receiveWorkspace(t, entered)
++	secondStarted := make(chan struct{})
++	go func() {
++		close(secondStarted)
++		destroy()
++	}()
++	receiveWorkspace(t, secondStarted)
++	select {
++	case <-entered:
++		t.Fatal("second DestroySandbox reached the agent while the first was in flight")
++	case <-time.After(50 * time.Millisecond):
++	}
++	release <- struct{}{}
++	for range 2 {
++		if err := receiveWorkspace(t, destroyed); err != nil {
++			t.Fatal(err)
++		}
++	}
++	select {
++	case <-entered:
++		t.Fatal("second DestroySandbox reached the agent after the first succeeded")
++	default:
++	}
++	expectWorkspaceActions(t, actions, workspaceAction{operation: "cleanup", disk: "d-shared"})
++}
++
++func TestMeasuredWorkspaceRollsBackNewDisksOnPrepareError(t *testing.T) {
++	i, actions := newWorkspaceTest(t, workspaceRedirector{
++		create: func(*pb.CreateContainerRequest) error { return nil },
++	})
++	if _, err := i.CreateContainer(context.Background(),
++		workspaceRequest("seed", `{"a":{"mount_point":"/seed","disk_id":"d-shared"}}`, workspaceMountAt("/seed"))); err != nil {
++		t.Fatal(err)
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "ownership", disk: "d-shared", gid: 1600})
++
++	helper := i.workspace.helper
++	failed := errors.New("guest helper failed")
++	i.workspace.helper = func(operation, disk string, options ...string) (string, error) {
++		resources, err := helper(operation, disk, options...)
++		if operation == "prepare" && disk == "d-broken" {
++			return "", failed
++		}
++		return resources, err
++	}
++	req := workspaceRequest("both", `{
++		"a":{"mount_point":"/sandbox","disk_id":"d-shared"},
++		"b":{"mount_point":"/retained","disk_id":"d-retained","readonly":false,"options":["rw"],"fs_group":"1"},
++		"c":{"mount_point":"/broken","disk_id":"d-broken"}
++	}`, workspaceMountAt("/sandbox"), workspaceMountAt("/retained", "ro"), workspaceMountAt("/broken"))
++	if _, err := i.CreateContainer(context.Background(), req); !errors.Is(err, failed) {
++		t.Fatalf("got %v, want %v", err, failed)
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-retained"},
++		workspaceAction{operation: "ownership", disk: "d-retained", gid: 1600},
++		workspaceAction{operation: "prepare", disk: "d-broken"},
++		workspaceAction{operation: "cleanup", disk: "d-retained", resources: "directory,link,mapper,mount"})
++	if req.OCI.Mounts[0].Source != "/host/source" {
++		t.Fatal("failed preparation rewrote the OCI mounts")
++	}
++}
++
++func TestMeasuredWorkspaceRollbackPreservesBorrowedResources(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		resources string
++	}{
++		{name: "existing mount and mapper"},
++		{name: "new mount on existing mapper", resources: "mount"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			i, actions := newWorkspaceTest(t, workspaceRedirector{})
++			helper := i.workspace.helper
++			i.workspace.helper = func(operation, disk string, options ...string) (string, error) {
++				resources, err := helper(operation, disk, options...)
++				if operation == "prepare" {
++					return tc.resources, err
++				}
++				return resources, err
++			}
++			failed := errors.New("ownership failed")
++			i.workspace.ownership = func(string, uint32) error { return failed }
++			req := workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`, workspaceMountAt("/sandbox"))
++			if _, err := i.CreateContainer(context.Background(), req); !errors.Is(err, failed) {
++				t.Fatalf("got %v, want %v", err, failed)
++			}
++			expected := []workspaceAction{{operation: "prepare", disk: "d-shared"}}
++			if tc.resources != "" {
++				expected = append(expected, workspaceAction{operation: "cleanup", disk: "d-shared", resources: "mount"})
++			}
++			expectWorkspaceActions(t, actions, expected...)
++		})
++	}
++}
++
++func TestMeasuredWorkspaceDestroyRetriesOnlyTheFailedMountRollback(t *testing.T) {
++	i, actions := newWorkspaceTest(t, workspaceRedirector{destroy: func() error { return nil }})
++	ownershipFailed := errors.New("ownership failed")
++	unmountFailed := errors.New("unmount failed")
++	i.workspace.ownership = func(string, uint32) error { return ownershipFailed }
++	helper := i.workspace.helper
++	cleanups := 0
++	i.workspace.helper = func(operation, disk string, options ...string) (string, error) {
++		resources, err := helper(operation, disk, options...)
++		if operation == "prepare" {
++			return "mount", err // The mapper was already open.
++		}
++		cleanups++
++		if cleanups == 1 {
++			return "mount", unmountFailed
++		}
++		return resources, err
++	}
++
++	req := workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`, workspaceMountAt("/sandbox"))
++	if _, err := i.CreateContainer(context.Background(), req); !errors.Is(err, ownershipFailed) || !errors.Is(err, unmountFailed) {
++		t.Fatalf("create: got %v, want ownership and unmount errors", err)
++	}
++	if _, err := i.DestroySandbox(context.Background(), &pb.DestroySandboxRequest{}); err != nil {
++		t.Fatal(err)
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "cleanup", disk: "d-shared", resources: "mount"},
++		workspaceAction{operation: "cleanup", disk: "d-shared", resources: "mount"})
++}
++
++func TestMeasuredWorkspaceRetainsHelperRollbackRemainder(t *testing.T) {
++	i, actions := newWorkspaceTest(t, workspaceRedirector{destroy: func() error { return nil }})
++	failed := errors.New("injected helper failure")
++	helper := i.workspace.helper
++	cleanups := 0
++	i.workspace.helper = func(operation, disk string, options ...string) (string, error) {
++		resources, err := helper(operation, disk, options...)
++		if operation == "prepare" {
++			return "link,mapper", failed
++		}
++		cleanups++
++		if cleanups == 1 {
++			return "link", failed
++		}
++		return resources, err
++	}
++
++	for range 2 {
++		req := workspaceRequest("agent", `{"a":{"mount_point":"/sandbox","disk_id":"d-shared"}}`, workspaceMountAt("/sandbox"))
++		if _, err := i.CreateContainer(context.Background(), req); !errors.Is(err, failed) {
++			t.Fatalf("create: got %v, want %v", err, failed)
++		}
++	}
++	if _, err := i.DestroySandbox(context.Background(), &pb.DestroySandboxRequest{}); err != nil {
++		t.Fatal(err)
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "cleanup", disk: "d-shared", resources: "link,mapper"},
++		workspaceAction{operation: "cleanup", disk: "d-shared", resources: "link"})
++}
++
++func TestMeasuredWorkspaceRetriesCreateAndDestroy(t *testing.T) {
++	failed := errors.New("injected failure")
++	createCalls, destroyCalls := 0, 0
++	i, actions := newWorkspaceTest(t, workspaceRedirector{
++		create: func(*pb.CreateContainerRequest) error {
++			createCalls++
++			if createCalls == 1 {
++				return failed
++			}
++			return nil
++		},
++		destroy: func() error {
++			destroyCalls++
++			if destroyCalls == 1 {
++				return failed
++			}
++			return nil
++		},
++	})
++	for _, want := range []error{failed, nil} {
++		req := workspaceRequest("seed", `{"a":{"mount_point":"/seed","disk_id":"d-shared"}}`, workspaceMountAt("/seed"))
++		if _, err := i.CreateContainer(context.Background(), req); !errors.Is(err, want) {
++			t.Fatalf("create: got %v, want %v", err, want)
++		}
++	}
++	expectWorkspaceActions(t, actions,
++		workspaceAction{operation: "prepare", disk: "d-shared"},
++		workspaceAction{operation: "ownership", disk: "d-shared", gid: 1600})
++
++	helper := i.workspace.helper
++	cleanupCalls := 0
++	i.workspace.helper = func(operation, disk string, options ...string) (string, error) {
++		resources, err := helper(operation, disk, options...)
++		cleanupCalls++
++		if cleanupCalls == 1 {
++			return "", failed
++		}
++		return resources, err
++	}
++	req := &pb.DestroySandboxRequest{}
++	if _, err := i.DestroySandbox(context.Background(), req); !errors.Is(err, failed) {
++		t.Fatalf("destroy forwarding: got %v, want %v", err, failed)
++	}
++	expectWorkspaceActions(t, actions)
++	if _, err := i.DestroySandbox(context.Background(), req); !errors.Is(err, failed) {
++		t.Fatalf("destroy cleanup: got %v, want %v", err, failed)
++	}
++	expectWorkspaceActions(t, actions, workspaceAction{operation: "cleanup", disk: "d-shared"})
++	if _, err := i.DestroySandbox(context.Background(), req); err != nil {
++		t.Fatal(err)
++	}
++	expectWorkspaceActions(t, actions, workspaceAction{operation: "cleanup", disk: "d-shared"})
++	if destroyCalls != 2 {
++		t.Fatalf("forwarded %d DestroySandbox RPCs, want 2", destroyCalls)
++	}
++}

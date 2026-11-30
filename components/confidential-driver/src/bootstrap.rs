@@ -2578,6 +2578,28 @@ pathlib.Path(args[args.index('--output') + 1]).write_text('package policy\ndefau
             Some("new")
         );
         assert_eq!(spec.image_pull_secrets.unwrap()[0].name, "pull-new");
+
+        let mut old_launch = restored;
+        old_launch
+            .workload
+            .spec
+            .as_mut()
+            .unwrap()
+            .volumes
+            .as_mut()
+            .unwrap()
+            .push(
+                serde_json::from_value(serde_json::json!({
+                    "name": "legacy-pvc",
+                    "persistentVolumeClaim": {"claimName": "data", "readOnly": true}
+                }))
+                .unwrap(),
+            );
+        assert!(matches!(
+            old_launch.workload_for_generation("new", &[], &config),
+            Err(crate::driver::KubernetesDriverError::Precondition(message))
+                if message.contains("persistentVolumeClaim.readOnly=true")
+        ));
         assert!(store.load_launch("different-sandbox", "ns", "uid").is_err());
     }
 
