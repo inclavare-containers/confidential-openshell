@@ -1,0 +1,197 @@
+From 07b48e179b656ad4411e3d9bfa6090530b184884 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:54:17 +0800
+Subject: [PATCH] alibabacloud: confirm instance absence after deletion errors
+
+An instance can disappear during concurrent cleanup. Confirm absence
+only when the exact instance returns a typed not-found error. Preserve
+the original deletion error when absence cannot be confirmed.
+
+Proposed for upstream. Related: cloud-api-adaptor #3473.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ src/cloud-providers/alibabacloud/provider.go  | 54 +++++++----
+ .../alibabacloud/provider_delete_test.go      | 96 +++++++++++++++++++
+ 2 files changed, 129 insertions(+), 21 deletions(-)
+ create mode 100644 src/cloud-providers/alibabacloud/provider_delete_test.go
+
+diff --git a/src/cloud-providers/alibabacloud/provider.go b/src/cloud-providers/alibabacloud/provider.go
+index 26312855..2edd63c5 100644
+--- a/src/cloud-providers/alibabacloud/provider.go
++++ b/src/cloud-providers/alibabacloud/provider.go
+@@ -369,32 +369,20 @@ func (p *alibabaCloudProvider) CreateInstance(ctx context.Context, podName, sand
+ }
+ 
+ func (p *alibabaCloudProvider) DeleteInstance(ctx context.Context, instanceID string) error {
++	if instanceID == "" {
++		return errors.New("refusing to delete an Alibaba Cloud instance without an ID")
++	}
+ 	logger.Printf("Deleting instance (%s)", instanceID)
+ 	err := p.waitUntilTimeout(time.Duration(time.Second*30), func() (bool, error) {
+-		req := ecs.DeleteInstanceRequest{
+-			InstanceId: tea.String(instanceID),
+-			Force:      tea.Bool(true),
+-		}
+-		resp, err := p.ecsClient.DeleteInstance(&req)
+-		if err != nil {
+-			if *err.(*tea.SDKError).Code == "IncorrectInstanceStatus" {
+-				logger.Printf("instance %s is not in the correct state to be deleted, retrying", instanceID)
+-				return false, nil
+-			}
+-
+-			if *err.(*tea.SDKError).Code == "InvalidInstanceId.NotFound" {
+-				logger.Printf("instance %s is not found", instanceID)
+-				return true, nil
+-			}
+-
+-			logger.Printf("failed to delete an instance: %v and the response is %v", err, resp)
+-			return false, fmt.Errorf("failed to delete an instance %s: %+v", instanceID, err)
++		err := p.deleteInstanceAndConfirmAbsence(instanceID)
++		if ecsErrorCode(err) == "IncorrectInstanceStatus" {
++			logger.Printf("instance %s is not in the correct state to be deleted, retrying", instanceID)
++			return false, nil
+ 		}
+-
+-		return true, nil
++		return err == nil, err
+ 	})
+ 	if err != nil {
+-		return fmt.Errorf("failed to delete an instance %s", instanceID)
++		return fmt.Errorf("failed to delete an instance %s: %w", instanceID, err)
+ 	}
+ 
+ 	logger.Printf("Deleted an instance %s", instanceID)
+@@ -414,6 +402,30 @@ func (p *alibabaCloudProvider) DeleteInstance(ctx context.Context, instanceID st
+ 	return nil
+ }
+ 
++func (p *alibabaCloudProvider) deleteInstanceAndConfirmAbsence(instanceID string) error {
++	id := tea.String(instanceID)
++	_, err := p.ecsClient.DeleteInstance(&ecs.DeleteInstanceRequest{InstanceId: id, Force: tea.Bool(true)})
++	if err == nil || ecsErrorCode(err) == "InvalidInstanceId.NotFound" {
++		return nil
++	}
++
++	// The instance may have disappeared during concurrent cleanup. Only a
++	// typed not-found for the exact ID confirms absence.
++	_, readErr := p.ecsClient.DescribeInstanceAttribute(&ecs.DescribeInstanceAttributeRequest{InstanceId: id})
++	if ecsErrorCode(readErr) == "InvalidInstanceId.NotFound" {
++		return nil
++	}
++	return err
++}
++
++func ecsErrorCode(err error) string {
++	var sdkErr *tea.SDKError
++	if errors.As(err, &sdkErr) && sdkErr != nil {
++		return tea.StringValue(sdkErr.Code)
++	}
++	return ""
++}
++
+ func (p *alibabaCloudProvider) Teardown() error {
+ 	return nil
+ }
+diff --git a/src/cloud-providers/alibabacloud/provider_delete_test.go b/src/cloud-providers/alibabacloud/provider_delete_test.go
+new file mode 100644
+index 00000000..b7f8a3e0
+--- /dev/null
++++ b/src/cloud-providers/alibabacloud/provider_delete_test.go
+@@ -0,0 +1,96 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package alibabacloud
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++
++	ecs "github.com/alibabacloud-go/ecs-20140526/v4/client"
++	"github.com/alibabacloud-go/tea/tea"
++)
++
++type fakeDeleteECSClient struct {
++	*ecs.Client
++	deleteErrors   []error
++	readError      error
++	deleteRequests []*ecs.DeleteInstanceRequest
++	readRequests   []*ecs.DescribeInstanceAttributeRequest
++}
++
++func (f *fakeDeleteECSClient) DeleteInstance(request *ecs.DeleteInstanceRequest) (*ecs.DeleteInstanceResponse, error) {
++	f.deleteRequests = append(f.deleteRequests, request)
++	if len(f.deleteErrors) == 0 {
++		return &ecs.DeleteInstanceResponse{}, nil
++	}
++	err := f.deleteErrors[0]
++	f.deleteErrors = f.deleteErrors[1:]
++	return nil, err
++}
++
++func (f *fakeDeleteECSClient) DescribeInstanceAttribute(request *ecs.DescribeInstanceAttributeRequest) (*ecs.DescribeInstanceAttributeResponse, error) {
++	f.readRequests = append(f.readRequests, request)
++	if f.readError != nil {
++		return nil, f.readError
++	}
++	return &ecs.DescribeInstanceAttributeResponse{Body: &ecs.DescribeInstanceAttributeResponseBody{
++		InstanceId: request.InstanceId,
++	}}, nil
++}
++
++func TestDeleteInstanceConfirmsAbsenceAfterError(t *testing.T) {
++	denied := &tea.SDKError{Code: tea.String("Forbidden.RAM")}
++	notFound := &tea.SDKError{Code: tea.String("InvalidInstanceId.NotFound")}
++	transportError := errors.New("delete response lost")
++	for _, test := range []struct {
++		name        string
++		deleteError error
++		readError   error
++		wantError   error
++		wantReads   int
++	}{
++		{name: "successful deletion"},
++		{name: "typed deletion not found", deleteError: fmt.Errorf("delete: %w", notFound)},
++		{name: "denied deletion of absent instance", deleteError: denied, readError: fmt.Errorf("read: %w", notFound), wantReads: 1},
++		{name: "lost response for absent instance", deleteError: transportError, readError: notFound, wantReads: 1},
++		{name: "real permission denial", deleteError: denied, wantError: denied, wantReads: 1},
++		{name: "read permission denial", deleteError: transportError, readError: denied, wantError: transportError, wantReads: 1},
++		{name: "ordinary network error", deleteError: transportError, readError: errors.New("read response lost"), wantError: transportError, wantReads: 1},
++		{name: "wrong not found code", deleteError: denied, readError: &tea.SDKError{Code: tea.String("InvalidRegionId.NotFound")}, wantError: denied, wantReads: 1},
++		{name: "untyped not found", deleteError: denied, readError: errors.New("InvalidInstanceId.NotFound"), wantError: denied, wantReads: 1},
++		{name: "SDK error without code", deleteError: denied, readError: &tea.SDKError{}, wantError: denied, wantReads: 1},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			client := &fakeDeleteECSClient{deleteErrors: []error{test.deleteError}, readError: test.readError}
++			p := &alibabaCloudProvider{ecsClient: client}
++			if err := p.DeleteInstance(context.Background(), "i-target"); !errors.Is(err, test.wantError) {
++				t.Fatalf("DeleteInstance() = %v, want %v", err, test.wantError)
++			}
++			if len(client.deleteRequests) != 1 ||
++				tea.StringValue(client.deleteRequests[0].InstanceId) != "i-target" ||
++				!tea.BoolValue(client.deleteRequests[0].Force) {
++				t.Fatalf("unexpected deletion requests: %v", client.deleteRequests)
++			}
++			if len(client.readRequests) != test.wantReads {
++				t.Fatalf("read requests = %d, want %d", len(client.readRequests), test.wantReads)
++			}
++			if test.wantReads == 1 && tea.StringValue(client.readRequests[0].InstanceId) != "i-target" {
++				t.Fatalf("unexpected absence check: %v", client.readRequests[0])
++			}
++		})
++	}
++}
++
++func TestDeleteInstanceRetriesIncorrectStatus(t *testing.T) {
++	client := &fakeDeleteECSClient{deleteErrors: []error{&tea.SDKError{Code: tea.String("IncorrectInstanceStatus")}}}
++	p := &alibabaCloudProvider{ecsClient: client}
++	if err := p.DeleteInstance(context.Background(), "i-starting"); err != nil {
++		t.Fatal(err)
++	}
++	if len(client.deleteRequests) != 2 || tea.StringValue(client.deleteRequests[1].InstanceId) != "i-starting" {
++		t.Fatalf("unexpected deletion requests: %v", client.deleteRequests)
++	}
++}
