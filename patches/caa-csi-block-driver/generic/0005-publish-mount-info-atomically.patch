@@ -1,0 +1,141 @@
+From 97b4c9764eb5e97262687bd0e07e3df2c530b523 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:38:23 +0800
+Subject: [PATCH] node: publish mount information atomically
+
+Write mountInfo.json to a temporary file beside the destination and rename it after close so concurrent readers see a complete record. Remove temporary files when publication fails.
+
+Upstream-Status: Pending
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/metadata_atomic.go      | 27 +++++++++++
+ pkg/driver/metadata_atomic_test.go | 72 ++++++++++++++++++++++++++++++
+ pkg/driver/nodeserver.go           |  2 +-
+ 3 files changed, 100 insertions(+), 1 deletion(-)
+ create mode 100644 pkg/driver/metadata_atomic.go
+ create mode 100644 pkg/driver/metadata_atomic_test.go
+
+diff --git a/pkg/driver/metadata_atomic.go b/pkg/driver/metadata_atomic.go
+new file mode 100644
+index 00000000..100636f6
+--- /dev/null
++++ b/pkg/driver/metadata_atomic.go
+@@ -0,0 +1,27 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package driver
++
++import (
++	"os"
++	"path/filepath"
++)
++
++func writeMountInfoAtomic(path string, data []byte) error {
++	tmp, err := os.CreateTemp(filepath.Dir(path), ".mountInfo.json.*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++
++	_, writeErr := tmp.Write(data)
++	closeErr := tmp.Close()
++	if writeErr != nil {
++		return writeErr
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	return os.Rename(tmp.Name(), path)
++}
+diff --git a/pkg/driver/metadata_atomic_test.go b/pkg/driver/metadata_atomic_test.go
+new file mode 100644
+index 00000000..b487723c
+--- /dev/null
++++ b/pkg/driver/metadata_atomic_test.go
+@@ -0,0 +1,72 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package driver
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestWriteMountInfoAtomicReadersSeeCompleteJSON(t *testing.T) {
++	path := filepath.Join(t.TempDir(), mountInfoFileName)
++	old := []byte(`{"device":"` + strings.Repeat("a", 65536) + `"}`)
++	updated := []byte(`{"device":"` + strings.Repeat("b", 65536) + `"}`)
++	if err := writeMountInfoAtomic(path, old); err != nil {
++		t.Fatal(err)
++	}
++
++	done := make(chan error, 1)
++	go func() {
++		for range 50 {
++			for _, data := range [][]byte{updated, old} {
++				if err := writeMountInfoAtomic(path, data); err != nil {
++					done <- err
++					return
++				}
++			}
++		}
++		done <- nil
++	}()
++
++	for {
++		data, err := os.ReadFile(path)
++		if err != nil {
++			<-done
++			t.Fatal(err)
++		}
++		if !bytes.Equal(data, old) && !bytes.Equal(data, updated) {
++			<-done
++			t.Fatalf("read %d bytes that did not match either complete record", len(data))
++		}
++		select {
++		case err := <-done:
++			if err != nil {
++				t.Fatal(err)
++			}
++			return
++		default:
++		}
++	}
++}
++
++func TestWriteMountInfoAtomicCleansUpFailedRename(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, mountInfoFileName)
++	if err := os.Mkdir(path, 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := writeMountInfoAtomic(path, []byte(`{}`)); err == nil {
++		t.Fatal("rename over a directory succeeded")
++	}
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(entries) != 1 || entries[0].Name() != mountInfoFileName || !entries[0].IsDir() {
++		t.Fatalf("failed rename left unexpected directory contents: %v", entries)
++	}
++}
+diff --git a/pkg/driver/nodeserver.go b/pkg/driver/nodeserver.go
+index 70f5cb3b..c2c1fb8f 100644
+--- a/pkg/driver/nodeserver.go
++++ b/pkg/driver/nodeserver.go
+@@ -240,7 +240,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
+ 	if err := os.MkdirAll(volumeDir, 0700); err != nil {
+ 		return nil, status.Errorf(codes.Internal, "failed to create kata direct volume dir %s: %v", volumeDir, err)
+ 	}
+-	if err := os.WriteFile(filepath.Join(volumeDir, mountInfoFileName), data, 0600); err != nil {
++	if err := writeMountInfoAtomic(filepath.Join(volumeDir, mountInfoFileName), data); err != nil {
+ 		return nil, status.Errorf(codes.Internal, "failed to write mountInfo.json: %v", err)
+ 	}
+ 
