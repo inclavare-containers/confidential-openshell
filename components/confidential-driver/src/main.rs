@@ -369,7 +369,6 @@ async fn main() -> Result<()> {
             policy_tools_dir: args.kata_policy_tools_dir,
             policy_registry_ca: args
                 .kata_policy_registry_ca
-                .or_else(|| std::env::var_os("REGISTRY_CA").map(PathBuf::from))
                 .filter(|path| !path.as_os_str().is_empty()),
             policy_pause_image: args.kata_policy_pause_image,
             bootstrap_store_dir: args.bootstrap_store_dir,
