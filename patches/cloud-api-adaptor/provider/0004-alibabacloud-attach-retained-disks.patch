@@ -1,0 +1,419 @@
+From ffe46145a4ac3af00b804ada22adcc1aa0064a73 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:56:14 +0800
+Subject: [PATCH] alibabacloud: attach retained data disks after release
+
+Wait for the new PodVM to reach Running. Before attachment, wait up
+to one minute per disk for ECS to report it available and unowned.
+The disk-state waits honor the caller's context. Retain disks on
+instance deletion and return the new instance on error for cleanup.
+
+Proposed for upstream. Related: cloud-api-adaptor #3297.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ src/cloud-providers/alibabacloud/provider.go  |   6 +
+ src/cloud-providers/alibabacloud/volumes.go   | 148 +++++++++++++
+ .../alibabacloud/volumes_test.go              | 207 ++++++++++++++++++
+ 3 files changed, 361 insertions(+)
+ create mode 100644 src/cloud-providers/alibabacloud/volumes.go
+ create mode 100644 src/cloud-providers/alibabacloud/volumes_test.go
+
+diff --git a/src/cloud-providers/alibabacloud/provider.go b/src/cloud-providers/alibabacloud/provider.go
+index d835c0c4..43576670 100644
+--- a/src/cloud-providers/alibabacloud/provider.go
++++ b/src/cloud-providers/alibabacloud/provider.go
+@@ -63,6 +63,7 @@ func encodeUserData(data string) (string, error) {
+ 
+ // Make ecsClient a mockable interface
+ type ecsClient interface {
++	DescribeDisksWithOptions(request *ecs.DescribeDisksRequest, runtime *teaRuntime.RuntimeOptions) (*ecs.DescribeDisksResponse, error)
+ 	RunInstances(
+ 		params *ecs.RunInstancesRequest) (*ecs.RunInstancesResponse, error)
+ 	DeleteInstanceWithOptions(
+@@ -75,6 +76,7 @@ type ecsClient interface {
+ 		params *ecs.DescribeInstanceAttributeRequest) (*ecs.DescribeInstanceAttributeResponse, error)
+ 	DescribeInstanceAttributeWithOptions(
+ 		params *ecs.DescribeInstanceAttributeRequest, runtime *teaRuntime.RuntimeOptions) (*ecs.DescribeInstanceAttributeResponse, error)
++	AttachDisk(params *ecs.AttachDiskRequest) (*ecs.AttachDiskResponse, error)
+ 	// Create NIC
+ 	CreateNetworkInterface(
+ 		params *ecs.CreateNetworkInterfaceRequest) (*ecs.CreateNetworkInterfaceResponse, error)
+@@ -348,6 +350,10 @@ func (p *alibabaCloudProvider) CreateInstance(ctx context.Context, podName, sand
+ 	}
+ 	logger.Printf("Instance %s is ready.", instanceID)
+ 
++	if err := p.attachDataDisks(ctx, instanceID, spec.Volumes); err != nil {
++		return instance, fmt.Errorf("attaching Alibaba Cloud data disks: %w", err)
++	}
++
+ 	ips, err := p.getIPs(*result.Body.InstanceIdSets.InstanceIdSet[0], p.ecsClient)
+ 	if err != nil {
+ 		logger.Printf("failed to get IPs for the instance : %v ", err)
+diff --git a/src/cloud-providers/alibabacloud/volumes.go b/src/cloud-providers/alibabacloud/volumes.go
+new file mode 100644
+index 00000000..76132d5e
+--- /dev/null
++++ b/src/cloud-providers/alibabacloud/volumes.go
+@@ -0,0 +1,148 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package alibabacloud
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"time"
++
++	ecs "github.com/alibabacloud-go/ecs-20140526/v4/client"
++	teaRuntime "github.com/alibabacloud-go/tea-utils/v2/service"
++	"github.com/alibabacloud-go/tea/tea"
++
++	provider "github.com/confidential-containers/cloud-api-adaptor/src/cloud-providers"
++)
++
++const (
++	instanceAttachableTimeout = 5 * time.Minute
++	dataDiskStateTimeout      = time.Minute
++	dataDiskPollInterval      = 2 * time.Second
++)
++
++func (p *alibabaCloudProvider) attachDataDisks(ctx context.Context, instanceID string, volumes []provider.CloudVolume) error {
++	if len(volumes) == 0 {
++		return nil
++	}
++	if err := p.waitForAttachableInstance(ctx, instanceID); err != nil {
++		return err
++	}
++
++	attached := make(map[string]bool)
++	for _, volume := range volumes {
++		diskID := volume.DiskID
++		if attached[diskID] {
++			continue
++		}
++		if err := p.waitForDataDisk(ctx, diskID, "Available", ""); err != nil {
++			return fmt.Errorf("wait for disk %s to become available: %w", diskID, err)
++		}
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		request := &ecs.AttachDiskRequest{
++			InstanceId:         tea.String(instanceID),
++			DiskId:             tea.String(diskID),
++			DeleteWithInstance: tea.Bool(false),
++			Bootable:           tea.Bool(false),
++		}
++		if _, err := p.ecsClient.AttachDisk(request); err != nil {
++			return fmt.Errorf("attach disk %s: %w", diskID, err)
++		}
++		if err := p.waitForDataDisk(ctx, diskID, "In_use", instanceID); err != nil {
++			return fmt.Errorf("wait for disk %s to attach: %w", diskID, err)
++		}
++		attached[diskID] = true
++		logger.Printf("Attached data disk %s to instance %s", diskID, instanceID)
++	}
++	return nil
++}
++
++// RunInstances can become queryable before it is ready for AttachDisk.
++func (p *alibabaCloudProvider) waitForAttachableInstance(ctx context.Context, instanceID string) error {
++	ctx, cancel := context.WithTimeout(ctx, instanceAttachableTimeout)
++	defer cancel()
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		response, err := p.ecsClient.DescribeInstanceAttribute(&ecs.DescribeInstanceAttributeRequest{InstanceId: tea.String(instanceID)})
++		if err != nil {
++			return fmt.Errorf("describe instance %s: %w", instanceID, err)
++		}
++		if response == nil || response.Body == nil {
++			return fmt.Errorf("describe instance %s returned an incomplete response", instanceID)
++		}
++		if tea.StringValue(response.Body.Status) == "Running" {
++			return nil
++		}
++		if err := waitForDataDiskPoll(ctx); err != nil {
++			return fmt.Errorf("waiting for instance %s to become attachable: %w", instanceID, err)
++		}
++	}
++}
++
++func (p *alibabaCloudProvider) waitForDataDisk(ctx context.Context, diskID, status, instanceID string) error {
++	ctx, cancel := context.WithTimeout(ctx, dataDiskStateTimeout)
++	defer cancel()
++	encodedIDs, _ := json.Marshal([]string{diskID})
++	request := &ecs.DescribeDisksRequest{
++		RegionId: tea.String(p.serviceConfig.Region), DiskIds: tea.String(string(encodedIDs)),
++	}
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		response, err := p.describeDataDisks(ctx, request)
++		if err != nil {
++			return err
++		}
++		if response == nil || response.Body == nil || response.Body.Disks == nil {
++			return fmt.Errorf("describe disk %s returned an incomplete response", diskID)
++		}
++		for _, disk := range response.Body.Disks.Disk {
++			if disk != nil && tea.StringValue(disk.DiskId) == diskID &&
++				tea.StringValue(disk.Status) == status && tea.StringValue(disk.InstanceId) == instanceID {
++				return nil
++			}
++		}
++		if err := waitForDataDiskPoll(ctx); err != nil {
++			return err
++		}
++	}
++}
++
++func (p *alibabaCloudProvider) describeDataDisks(ctx context.Context, request *ecs.DescribeDisksRequest) (*ecs.DescribeDisksResponse, error) {
++	type result struct {
++		response *ecs.DescribeDisksResponse
++		err      error
++	}
++	// The SDK takes no context. Let the caller stop waiting for this read,
++	// and bound the SDK's HTTP request separately.
++	done := make(chan result, 1)
++	go func() {
++		response, err := p.ecsClient.DescribeDisksWithOptions(request, &teaRuntime.RuntimeOptions{
++			ReadTimeout: tea.Int(int(dataDiskStateTimeout / time.Millisecond)),
++		})
++		done <- result{response: response, err: err}
++	}()
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case r := <-done:
++		return r.response, r.err
++	}
++}
++
++func waitForDataDiskPoll(ctx context.Context) error {
++	timer := time.NewTimer(dataDiskPollInterval)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-timer.C:
++		return nil
++	}
++}
+diff --git a/src/cloud-providers/alibabacloud/volumes_test.go b/src/cloud-providers/alibabacloud/volumes_test.go
+new file mode 100644
+index 00000000..c1f335f0
+--- /dev/null
++++ b/src/cloud-providers/alibabacloud/volumes_test.go
+@@ -0,0 +1,207 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package alibabacloud
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"testing"
++	"testing/synctest"
++
++	ecs "github.com/alibabacloud-go/ecs-20140526/v4/client"
++	teaRuntime "github.com/alibabacloud-go/tea-utils/v2/service"
++	"github.com/alibabacloud-go/tea/tea"
++
++	provider "github.com/confidential-containers/cloud-api-adaptor/src/cloud-providers"
++	"github.com/confidential-containers/cloud-api-adaptor/src/cloud-providers/util/cloudinit"
++)
++
++type fakeVolumeECSClient struct {
++	*ecs.Client
++	t               *testing.T
++	instanceStatus  string
++	instanceQueries int
++	instanceHook    func()
++	attachRequests  []*ecs.AttachDiskRequest
++	attached        map[string]string
++	attachError     func(string) error
++	diskHook        func(*ecs.DescribeDisksResponseBodyDisksDisk)
++	diskQueries     int
++}
++
++func newFakeVolumeProvider(t *testing.T) (*alibabaCloudProvider, *fakeVolumeECSClient) {
++	client := &fakeVolumeECSClient{t: t, instanceStatus: "Running", attached: make(map[string]string)}
++	config := &Config{Region: "cn-hangzhou", InstanceType: "ecs.g8i.xlarge"}
++	return &alibabaCloudProvider{ecsClient: client, serviceConfig: config}, client
++}
++
++func (f *fakeVolumeECSClient) RunInstances(*ecs.RunInstancesRequest) (*ecs.RunInstancesResponse, error) {
++	return &ecs.RunInstancesResponse{Body: &ecs.RunInstancesResponseBody{
++		InstanceIdSets: &ecs.RunInstancesResponseBodyInstanceIdSets{InstanceIdSet: tea.StringSlice([]string{"i-peerpod"})},
++	}}, nil
++}
++
++func (f *fakeVolumeECSClient) DescribeInstanceAttribute(*ecs.DescribeInstanceAttributeRequest) (*ecs.DescribeInstanceAttributeResponse, error) {
++	f.instanceQueries++
++	if f.instanceHook != nil {
++		f.instanceHook()
++	}
++	return &ecs.DescribeInstanceAttributeResponse{Body: &ecs.DescribeInstanceAttributeResponseBody{
++		Status: tea.String(f.instanceStatus),
++	}}, nil
++}
++
++func (f *fakeVolumeECSClient) AttachDisk(request *ecs.AttachDiskRequest) (*ecs.AttachDiskResponse, error) {
++	if f.instanceStatus != "Running" {
++		f.t.Fatalf("attempted attachment while instance was %s", f.instanceStatus)
++	}
++	if request.DeleteWithInstance == nil || tea.BoolValue(request.DeleteWithInstance) ||
++		request.Bootable == nil || tea.BoolValue(request.Bootable) {
++		f.t.Fatal("attachment must request a retained data disk")
++	}
++	f.attachRequests = append(f.attachRequests, request)
++	diskID := tea.StringValue(request.DiskId)
++	if f.attachError != nil {
++		if err := f.attachError(diskID); err != nil {
++			return nil, err
++		}
++	}
++	f.attached[diskID] = tea.StringValue(request.InstanceId)
++	return &ecs.AttachDiskResponse{}, nil
++}
++
++func (f *fakeVolumeECSClient) DescribeDisksWithOptions(request *ecs.DescribeDisksRequest, _ *teaRuntime.RuntimeOptions) (*ecs.DescribeDisksResponse, error) {
++	var ids []string
++	if err := json.Unmarshal([]byte(tea.StringValue(request.DiskIds)), &ids); err != nil || len(ids) != 1 {
++		f.t.Errorf("expected a query for one disk: %v, %v", ids, err)
++		return nil, fmt.Errorf("unexpected disk query: %v", request)
++	}
++	f.diskQueries++
++	disk := &ecs.DescribeDisksResponseBodyDisksDisk{DiskId: tea.String(ids[0]), Status: tea.String("Available")}
++	if instanceID, found := f.attached[ids[0]]; found {
++		disk.InstanceId = tea.String(instanceID)
++		disk.Status = tea.String("In_use")
++	}
++	if f.diskHook != nil {
++		f.diskHook(disk)
++	}
++	return &ecs.DescribeDisksResponse{Body: &ecs.DescribeDisksResponseBody{
++		Disks: &ecs.DescribeDisksResponseBodyDisks{Disk: []*ecs.DescribeDisksResponseBodyDisksDisk{disk}},
++	}}, nil
++}
++
++func TestAttachAlibabaDataDisks(t *testing.T) {
++	p, client := newFakeVolumeProvider(t)
++	volumes := []provider.CloudVolume{{DiskID: "d-one"}, {DiskID: "d-two"}, {DiskID: "d-one"}}
++	if err := p.attachDataDisks(context.Background(), "i-peerpod", volumes); err != nil {
++		t.Fatal(err)
++	}
++	if len(client.attachRequests) != 2 || client.diskQueries != 4 {
++		t.Fatalf("attach calls=%d, disk queries=%d", len(client.attachRequests), client.diskQueries)
++	}
++	for n, req := range client.attachRequests {
++		if tea.StringValue(req.DiskId) != volumes[n].DiskID || tea.StringValue(req.InstanceId) != "i-peerpod" {
++			t.Fatalf("unexpected attachment request %v", req)
++		}
++	}
++}
++
++func TestAttachAlibabaDataDisksWaitsForReadyStates(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p, client := newFakeVolumeProvider(t)
++		client.instanceStatus = "Starting"
++		client.instanceHook = func() {
++			if client.instanceQueries == 2 {
++				client.instanceStatus = "Running"
++			}
++		}
++		client.diskHook = func(disk *ecs.DescribeDisksResponseBodyDisksDisk) {
++			switch client.diskQueries {
++			case 1:
++				disk.Status = tea.String("In_use")
++				disk.InstanceId = tea.String("i-old")
++			case 2:
++				disk.Status = tea.String("Detaching")
++				disk.InstanceId = tea.String("i-old")
++			case 3:
++				if len(client.attachRequests) != 0 {
++					t.Error("attached the disk before the old instance released it")
++				}
++			case 4:
++				disk.Status = tea.String("Attaching")
++			}
++		}
++		if err := p.attachDataDisks(t.Context(), "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}}); err != nil {
++			t.Fatal(err)
++		}
++		if client.instanceQueries != 2 || client.diskQueries != 5 || len(client.attachRequests) != 1 {
++			t.Fatalf("instance queries=%d, disk queries=%d, attachments=%d", client.instanceQueries, client.diskQueries, len(client.attachRequests))
++		}
++	})
++}
++
++func TestAttachAlibabaDataDisksTimesOutWhileOldInstanceOwnsDisk(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p, client := newFakeVolumeProvider(t)
++		client.attached["d-one"] = "i-old"
++		err := p.attachDataDisks(t.Context(), "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}})
++		if !errors.Is(err, context.DeadlineExceeded) || len(client.attachRequests) != 0 {
++			t.Fatalf("error=%v, attachments=%d", err, len(client.attachRequests))
++		}
++	})
++}
++
++func TestAttachAlibabaDataDisksCancelsPendingReleaseQuery(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p, client := newFakeVolumeProvider(t)
++		started, release := make(chan struct{}), make(chan struct{})
++		defer close(release)
++		client.diskHook = func(*ecs.DescribeDisksResponseBodyDisksDisk) {
++			close(started)
++			<-release
++		}
++
++		ctx, cancel := context.WithCancel(t.Context())
++		defer cancel()
++		go func() {
++			<-started
++			cancel()
++		}()
++		err := p.attachDataDisks(ctx, "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}})
++		if !errors.Is(err, context.Canceled) || len(client.attachRequests) != 0 {
++			t.Fatalf("error=%v, attachments=%d", err, len(client.attachRequests))
++		}
++	})
++}
++
++func TestCreateInstanceReturnsInstanceWhenDiskAttachFails(t *testing.T) {
++	p, client := newFakeVolumeProvider(t)
++	failure := errors.New("disk is in another zone")
++	client.attachError = func(diskID string) error {
++		if diskID == "d-two" {
++			return failure
++		}
++		return nil
++	}
++	spec := provider.InstanceTypeSpec{Volumes: []provider.CloudVolume{{DiskID: "d-one"}, {DiskID: "d-two"}}}
++	instance, err := p.CreateInstance(t.Context(), "pod", "sandbox", &cloudinit.CloudConfig{}, spec)
++	if !errors.Is(err, failure) || instance == nil || instance.ID != "i-peerpod" {
++		t.Fatalf("instance=%v, error=%v", instance, err)
++	}
++	if client.attached["d-one"] != instance.ID || client.attached["d-two"] != "" {
++		t.Fatalf("unexpected attachments: %v", client.attached)
++	}
++}
++
++func TestAttachAlibabaDataDisksWithoutVolumes(t *testing.T) {
++	p, client := newFakeVolumeProvider(t)
++	if err := p.attachDataDisks(context.Background(), "i-peerpod", nil); err != nil {
++		t.Fatal(err)
++	}
++	if client.instanceQueries != 0 || len(client.attachRequests) != 0 || client.diskQueries != 0 {
++		t.Fatal("volume-free instance should not enter attachment flow")
++	}
++}
