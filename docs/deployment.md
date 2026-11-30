@@ -156,7 +156,9 @@ serve native Kata.
 ### ACK images and chart
 
 Push the three images to a registry the cluster can pull from, and record
-their digests:
+their digests. If that registry uses a private CA, configure containerd on the
+workers to trust it
+([hosts.toml](https://github.com/containerd/containerd/blob/main/docs/hosts.md)):
 
 ```bash
 make -C $SRC/cloud-api-adaptor/src/cloud-api-adaptor image RELEASE_BUILD=true \
@@ -298,7 +300,8 @@ KBS refuses anonymous requests:
 
 ```bash
 export KBS_URL=https://$HOST_IP:8443 KBS_CA=/etc/trustee/tls/ca.pem
-curl --cacert $KBS_CA -s -o /dev/null -w '%{http_code}\n' \
+curl --cacert $KBS_CA --retry 30 --retry-connrefused --retry-delay 1 \
+  -s -o /dev/null -w '%{http_code}\n' \
   $KBS_URL/kbs/v0/resource/default/bootstrap/anonymous-check   # 401
 ```
 
@@ -318,6 +321,10 @@ so generate it once per deployment:
 python3 deployment/guest/render-guest-initdata.py --kbs-url $KBS_URL --kbs-ca $KBS_CA \
   > /etc/openshell-confidential/guest-initdata-base.toml
 ```
+
+If the guests pull images from a registry with a private CA, add
+`--registry-ca /path/to/ca.pem` here and set `OPENSHELL_KATA_POLICY_REGISTRY_CA`
+to the same file in `driver.env`, so `genpolicy` on T trusts it too.
 
 For native Kata with public images, add `--image-pull-proxy
 http://$HOST_IP:3128` (see [pull proxy](#public-images-through-a-pull-proxy)).
@@ -365,7 +372,8 @@ to a private OSS bucket in the same region, then import it with UEFI boot:
 
 ```bash
 aliyun oss cp "$RELEASE/guest.qcow2" oss://$BUCKET/guest.qcow2
-aliyun ecs ImportImage --RegionId $REGION --Architecture x86_64 --OSType linux \
+aliyun ecs ImportImage --force --version 2014-05-26 --RegionId $REGION \
+  --Architecture x86_64 --OSType linux \
   --Platform Ubuntu --BootMode UEFI --Features.NvmeSupport supported \
   --DiskDeviceMapping.1.OSSBucket $BUCKET --DiskDeviceMapping.1.OSSObject guest.qcow2 \
   --DiskDeviceMapping.1.Format QCOW2 --DiskDeviceMapping.1.DiskImageSize 20 \
@@ -407,8 +415,12 @@ request timeout so a PodVM can finish booting:
 kubectl label node $NODE node.kubernetes.io/worker= --overwrite
 ```
 
-In the ACK node pool, add the kubelet argument
-`--runtime-request-timeout=600s`, then confirm it on each node:
+Add the kubelet argument `--runtime-request-timeout=600s` on each worker. ACK
+workers read extra kubelet arguments from
+`/etc/kubernetes/kubelet-customized-args.conf`; append it to
+`KUBELET_CUSTOMIZED_ARGS` there and run `systemctl restart kubelet`. Put the
+same change in the node pool's user data so new nodes get it. Confirm it on
+each node:
 
 ```bash
 kubectl get --raw /api/v1/nodes/$NODE/proxy/configz | jq .kubeletconfig.runtimeRequestTimeout
@@ -456,6 +468,8 @@ the region, zone (the PodVM zone), cluster ID, CSI role and the CSI image
 digest, then install the chart built from the patched source:
 
 ```bash
+kubectl -n confidential-containers-system wait --for=condition=Available \
+  deploy --all --timeout=10m
 kubectl create namespace caa-csi-block
 helm upgrade --install caa-csi-block $RELEASE/caa-csi-block-driver-*.tgz \
   -n confidential-containers-system -f csi-values.yaml --wait
