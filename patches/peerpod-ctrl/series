@@ -1,1 +1,2 @@
-../cloud-api-adaptor/generic/0002-alibabacloud-confirm-delete-absence.patch
+../cloud-api-adaptor/provider/0001-alibabacloud-confirm-delete-absence.patch
+../cloud-api-adaptor/provider/0002-alibabacloud-retry-initializing-delete.patch

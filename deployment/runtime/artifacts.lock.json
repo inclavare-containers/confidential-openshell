@@ -34,8 +34,7 @@
   },
   "charts": {
     "kata-deploy-4.4.0.tgz": "eab4e1e75c344d828c932309607014248688fd2e3b76c8e1a57701a93af2d637",
-    "peerpodctrl-0.5.0.tgz": "71c0a6af81efbea805afb2c04d608d1c8625a6738b1a7f80c3e2936961004a02",
-    "peerpods-webhook-0.5.0.tgz": "444f645f245dbe6903b6cc2bca7b3bf0e8238fcd2f6cb4c1763b8c769ef81b40"
+    "peerpods-0.6.0.tgz": "187146fe863815af03d0935e8bd45c2d294079300966f2b8a3acf121a54b029e"
   },
   "downloads": {
     "gateway": {
@@ -66,9 +65,9 @@
     "supervisor": "ghcr.io/nvidia/openshell/supervisor@sha256:e93c39c4afe715ae5409b19d20cea74db767c51ac8cf1f92970d7925efe925e5",
     "trustee_as": "ghcr.io/confidential-containers/attestation-service@sha256:5d48359ce4b47c3670f2152b7faab7d5367e058ddede828fba25f74df7143780",
     "trustee_kbs": "ghcr.io/confidential-containers/key-broker-service@sha256:b130e7dc7f2aea98cbaa659cb4537f2c36a10ef5d23dca33718f838cdf1a875a",
-    "caa": "ghcr.io/confidential-containers/cloud-api-adaptor@sha256:4bbcbbaa0beb71e1217c75e5d44c4d8d8d46c868ade3298c216389b9653db33d",
-    "peerpod_ctrl_runtime": "ghcr.io/confidential-containers/peerpod-ctrl@sha256:98e91b85addece32e8ffa09afb8dddb29664386d3734fbc9eed4a23b6898d066",
-    "peerpod_webhook": "ghcr.io/confidential-containers/peer-pods-webhook@sha256:6b76785b6c57f95437b745132935329c19bd357852139dea1a457cc6ffd47e0f",
+    "caa": "ghcr.io/confidential-containers/cloud-api-adaptor@sha256:4c837ebd690f9801704dc5e5c3c6c8d0c379ac707cf2329d91cbe2b874517472",
+    "peerpod_ctrl_runtime": "ghcr.io/confidential-containers/peerpod-ctrl@sha256:9196d421b66f2c18e46c06efdc1991331fefa81caf795fc3476fac42553e0dfe",
+    "peerpod_webhook": "ghcr.io/confidential-containers/peer-pods-webhook@sha256:d65da3d830df15a0372dce00e83cc361c4036dd6aa016cb066965d9f530daa69",
     "agent_sandbox_controller": "registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:e38c6b2e5daeb2681f8f5ab172671de19d4d3d7052c88a40a34f298bb84649f8",
     "cert_manager_controller": "quay.io/jetstack/cert-manager-controller@sha256:1e4af57beb469cc3bb0fb48b9201caea2723819b9ffd3c3ea98568f55b4dd38b",
     "cert_manager_webhook": "quay.io/jetstack/cert-manager-webhook@sha256:953a97df613f7da7eda8ce4b1c8d8e6b50963db0800fab595d040db6eb5cb060",
@@ -90,12 +89,12 @@
   "build": {
     "peerpod_ctrl": {
       "repository": "openshell/peerpod-ctrl",
-      "tag": "36dfe902-alibabacloud"
+      "tag": "5b1d829d-alibabacloud"
     },
     "caa": {
       "go_version": "1.26.11",
       "build_args": {
-        "VERSION": "post-v0.23.0-36dfe902"
+        "VERSION": "v0.24.0"
       }
     }
   }

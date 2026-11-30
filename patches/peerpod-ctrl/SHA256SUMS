@@ -1,1 +1,2 @@
-842198f977f769890417138e65ddced0540c2674f7ca2918158846f09eb81975  ../cloud-api-adaptor/generic/0002-alibabacloud-confirm-delete-absence.patch
+7e2fb6d3d3c79e2c61d84199f6aa839be14ad1e6d34a772b89b98ccded327bb0  ../cloud-api-adaptor/provider/0001-alibabacloud-confirm-delete-absence.patch
+7371f261b5665cc3951ff1858fe494366247d6a8b483bd997bae429fa59c93b8  ../cloud-api-adaptor/provider/0002-alibabacloud-retry-initializing-delete.patch

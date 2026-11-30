@@ -144,11 +144,8 @@ manager = named(controller_pod['containers'])['manager']
 assert any(ref.get('configMapRef', {}).get('name') == 'peer-pods-cm' for ref in manager['envFrom'])
 check_rrsa(controller_pod, manager)
 
-# Digest of the webhook image shipped with PeerPods 0.6.0.
-webhook_image = ('ghcr.io/confidential-containers/peer-pods-webhook@'
-                 'sha256:d65da3d830df15a0372dce00e83cc361c4036dd6aa016cb066965d9f530daa69')
 assert images(ack) == kata_images | {
-    webhook_image, f'ghcr.io/example/cloud-api-adaptor@sha256:{digest}', f'ghcr.io/example/peerpod-ctrl@sha256:{digest}',
+    locked['peerpod_webhook'], f'ghcr.io/example/cloud-api-adaptor@sha256:{digest}', f'ghcr.io/example/peerpod-ctrl@sha256:{digest}',
 }
 
 csi = load(tmp / 'csi.yaml')

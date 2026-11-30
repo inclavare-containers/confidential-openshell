@@ -3,7 +3,7 @@
   "platform": "linux/amd64",
   "podvm": {
     "source": "cloud-api-adaptor",
-    "commit": "36dfe90219fd57b26a3d984c0be20ca67eed45e8",
+    "commit": "5b1d829d46ce35ae952f50929106e999f622b75e",
     "distribution": "ubuntu",
     "release": "resolute",
     "profile": "production",
