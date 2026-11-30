@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "deployment/openshell/libexec/openshell-confidential"))
 import agent_policy as policy
 
 
@@ -20,7 +20,7 @@ def supervisor_pod():
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"namespace": "sandbox", "labels": {policy.ROLE_LABEL: "supervisor"}},
         "spec": {
-            "runtimeClassName": "kata-remote", "automountServiceAccountToken": False,
+            "runtimeClassName": "custom-peer", "automountServiceAccountToken": False,
             "enableServiceLinks": False,
             "overhead": {"cpu": "250m", "memory": "120Mi"},
             "schedulingGates": [{"name": "openshell.ai/bootstrap"}],
@@ -71,6 +71,7 @@ class MeasuredPolicyBindingTest(unittest.TestCase):
                     mock.patch.object(policy.subprocess, "run", side_effect=inspect_cwd):
                 with self.assertRaises(policy.PolicyError):
                     policy.generate(supervisor_pod(), role="supervisor", tools_dir=fixture,
+                                    backend="peerpods", runtime_class="custom-peer",
                                     pause_image=(
                                         "registry.k8s.io/pause@sha256:" + "a" * 64))
             self.assertEqual(len(observed), 1)
@@ -79,7 +80,7 @@ class MeasuredPolicyBindingTest(unittest.TestCase):
     def test_actual_supervisor_pod_is_unchanged_by_tool_normalization(self):
         actual = supervisor_pod()
         saved = copy.deepcopy(actual)
-        policy._validate_pod(actual, "supervisor", "kata-remote")
+        policy._validate_pod(actual, "supervisor", "custom-peer")
         tool_input = policy._genpolicy_pod(actual, "supervisor")
         self.assertEqual(actual, saved)
         self.assertEqual(actual["spec"]["securityContext"]["supplementalGroups"], [0])
@@ -89,7 +90,7 @@ class MeasuredPolicyBindingTest(unittest.TestCase):
     def test_runtime_class_overhead_is_tool_only(self):
         actual = supervisor_pod()
         saved = copy.deepcopy(actual)
-        policy._validate_pod(actual, "supervisor", "kata-remote")
+        policy._validate_pod(actual, "supervisor", "custom-peer")
         self.assertNotIn("overhead", policy._genpolicy_pod(actual, "supervisor")["spec"])
         self.assertEqual(actual, saved)
         for overhead in ({"cpu": "500m", "memory": "120Mi"}, None):
@@ -99,7 +100,7 @@ class MeasuredPolicyBindingTest(unittest.TestCase):
                     drifted["spec"].pop("overhead")
                 else:
                     drifted["spec"]["overhead"] = overhead
-                policy._validate_pod(drifted, "supervisor", "kata-remote")
+                policy._validate_pod(drifted, "supervisor", "custom-peer")
 
 
 if __name__ == "__main__":
@@ -122,12 +123,12 @@ class TrustedLaunchTests(unittest.TestCase):
     def test_native_kata_preserves_container_resource_requests(self):
         expected, actual = self.pair()
         for pod in (expected, actual):
-            pod['spec']['runtimeClassName'] = 'kata-qemu-tdx'
+            pod['spec']['runtimeClassName'] = 'custom-native'
             pod['spec']['containers'][0]['resources'] = {'requests': {'memory': '2Gi'}}
-        policy._trusted_policy_pod(expected, actual)
+        policy._trusted_policy_pod(expected, actual, "native-kata")
         actual['spec']['containers'][0]['resources']['requests']['memory'] = '4Gi'
         with self.assertRaises(policy.PolicyError):
-            policy._trusted_policy_pod(expected, actual)
+            policy._trusted_policy_pod(expected, actual, "native-kata")
 
     def test_defaults_and_placement_do_not_change_trusted_execution(self):
         expected, actual = self.pair()
@@ -136,11 +137,11 @@ class TrustedLaunchTests(unittest.TestCase):
         actual['spec']['nodeSelector'] = {'node.kubernetes.io/worker': ''}
         actual['spec']['tolerations'] = [{'key': 'node.kubernetes.io/not-ready', 'operator': 'Exists'}]
         actual['metadata']['annotations'] = {'untrusted': 'must-not-enter-policy'}
-        pod = policy._trusted_policy_pod(expected, actual)
+        pod = policy._trusted_policy_pod(expected, actual, "peerpods")
         self.assertNotIn('untrusted', pod['metadata']['annotations'])
         self.assertNotIn('nodeSelector', pod['spec'])
         self.assertEqual(pod['spec']['containers'][0]['command'], ['/openshell-supervisor'])
-        policy._validate_pod(pod, 'supervisor', 'kata-remote')
+        policy._validate_pod(pod, 'supervisor', 'custom-peer')
 
     def test_apiserver_omits_empty_env_values_and_supplemental_groups(self):
         expected, actual = self.pair()
@@ -148,24 +149,24 @@ class TrustedLaunchTests(unittest.TestCase):
         expected['spec']['containers'][0]['env'].append({'name': 'EMPTY', 'value': ''})
         actual['spec']['securityContext'].pop('supplementalGroups', None)
         actual['spec']['containers'][0]['env'].append({'name': 'EMPTY'})
-        result = policy._trusted_policy_pod(expected, actual)
+        result = policy._trusted_policy_pod(expected, actual, "peerpods")
         self.assertEqual(result['spec']['containers'][0]['env'][-1]['value'], '')
         actual['spec']['securityContext']['supplementalGroups'] = [0]
         with self.assertRaises(policy.PolicyError):
-            policy._trusted_policy_pod(expected, actual)
+            policy._trusted_policy_pod(expected, actual, "peerpods")
 
     def test_comparison_defaults_do_not_enter_unsupported_kata_pvc_schema(self):
         expected, actual = self.pair()
         volume = {'name': 'workspace', 'persistentVolumeClaim': {'claimName': 'workspace-test'}}
         expected['spec']['volumes'].append(copy.deepcopy(volume))
         actual['spec']['volumes'].append(copy.deepcopy(volume))
-        trusted = policy._trusted_policy_pod(expected, actual)
+        trusted = policy._trusted_policy_pod(expected, actual, "peerpods")
         rendered = policy._genpolicy_pod(trusted, 'supervisor')
         pvc = next(v['persistentVolumeClaim'] for v in rendered['spec']['volumes'] if v['name'] == 'workspace')
         self.assertEqual(pvc, {'claimName': 'workspace-test'})
         actual['spec']['volumes'][-1]['persistentVolumeClaim']['readOnly'] = True
         with self.assertRaises(policy.PolicyError):
-            policy._trusted_policy_pod(expected, actual)
+            policy._trusted_policy_pod(expected, actual, "peerpods")
 
     def test_execution_mutations_fail_before_policy_tool_or_authorization(self):
         mutations = [
@@ -186,5 +187,5 @@ class TrustedLaunchTests(unittest.TestCase):
                 mutate(actual)
                 with mock.patch.object(policy.subprocess, 'run') as tool:
                     with self.assertRaisesRegex(policy.PolicyError, 'execution differs'):
-                        policy._trusted_policy_pod(expected, actual)
+                        policy._trusted_policy_pod(expected, actual, "peerpods")
                     tool.assert_not_called()

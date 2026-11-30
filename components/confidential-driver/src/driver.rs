@@ -702,7 +702,6 @@ fn kubernetes_driver_volume_mount_to_k8s(
 // duplicated on disk.  The plan is to replace this with proper container
 // snapshotting so that only the diff from the base image is persisted.
 
-const NATIVE_RUNTIME_CLASS: &str = "kata-qemu-tdx";
 const NATIVE_WORKSPACE_DEVICE: &str = "/dev/openshell-workspace";
 const NATIVE_WORKSPACE_DATA: &str = "openshell-volume-data";
 const NATIVE_WORKSPACE_CONTROL: &str = "openshell-volume-control";
@@ -740,7 +739,24 @@ pub struct KubernetesComputeDriver {
     lifecycle_gates: Arc<LifecycleGates>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConfidentialBackend {
+    #[value(name = "peerpods")]
+    PeerPods,
+    NativeKata,
+}
+
+impl ConfidentialBackend {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::PeerPods => "peerpods",
+            Self::NativeKata => "native-kata",
+        }
+    }
+}
+
 pub struct ConfidentialDriverSettings {
+    pub backend: ConfidentialBackend,
     pub initdata_base: PathBuf,
     pub client_tls_ca: PathBuf,
     pub policy_generator: PathBuf,
@@ -786,6 +802,7 @@ fn validate_confidential_gateway_endpoint(endpoint: &str) -> Result<(), Kubernet
 struct ConfidentialProfile {
     #[cfg(test)]
     _fixture: Option<tempfile::TempDir>,
+    backend: ConfidentialBackend,
     store: BootstrapStore,
     initdata: GuestInitdata,
     client_tls: TrustedClientTlsPaths,
@@ -927,8 +944,7 @@ impl KubernetesComputeDriver {
                 workspace_key_uri,
                 allow_workspace_initialize,
                 generated_policy,
-                workspace_owner
-                    .filter(|_| self.config.default_runtime_class_name == NATIVE_RUNTIME_CLASS),
+                workspace_owner.filter(|_| profile.backend == ConfidentialBackend::NativeKata),
             )
             .map_err(KubernetesDriverError::Precondition)
     }
@@ -997,6 +1013,8 @@ impl KubernetesComputeDriver {
         let mut command = tokio::process::Command::new("python3");
         command
             .arg(&profile.policy_generator)
+            .arg("--backend")
+            .arg(profile.backend.as_str())
             .arg("--role")
             .arg(role.as_str())
             .arg("--tools-dir")
@@ -1009,9 +1027,7 @@ impl KubernetesComputeDriver {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        if workspace_key_uri.is_some()
-            && self.config.default_runtime_class_name != NATIVE_RUNTIME_CLASS
-        {
+        if workspace_key_uri.is_some() && profile.backend == ConfidentialBackend::PeerPods {
             let mounts = profile
                 .store
                 .workspace_mounts(sandbox_id, namespace, cr_uid)
@@ -1351,7 +1367,7 @@ impl KubernetesComputeDriver {
                             )));
                         }
                         if let Some(pv_uid) = pv.metadata.uid.filter(|uid| !uid.is_empty()) {
-                            if self.config.default_runtime_class_name == NATIVE_RUNTIME_CLASS
+                            if self.confidential.backend == ConfidentialBackend::NativeKata
                                 && pv_spec.and_then(|spec| spec.volume_mode.as_deref()) == Some("Block")
                             {
                                 return Ok::<_, KubernetesDriverError>((pv_uid, None));
@@ -1583,6 +1599,7 @@ impl KubernetesComputeDriver {
         let confidential = Arc::new(ConfidentialProfile {
             #[cfg(test)]
             _fixture: None,
+            backend: confidential_settings.backend,
             initdata: GuestInitdata::load(&confidential_settings.initdata_base)
                 .and_then(|base| match &confidential_settings.policy_registry_ca {
                     Some(ca) => base.with_registry_ca(ca),
@@ -1601,6 +1618,7 @@ impl KubernetesComputeDriver {
                 &confidential_settings.kbs_policy_output,
                 &confidential_settings.as_policy_output,
                 &confidential_settings.trustee_config,
+                confidential_settings.backend,
             )
             .map_err(|error| KubernetesDriverError::Precondition(error.to_string()))?,
         });
@@ -2283,6 +2301,7 @@ impl KubernetesComputeDriver {
             image_pull_secrets: &self.config.image_pull_secrets,
             default_runtime_class_name: &self.config.default_runtime_class_name,
             service_account_name: &self.config.service_account_name,
+            backend: self.confidential.backend,
             ..Default::default()
         };
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
@@ -2721,6 +2740,7 @@ impl KubernetesComputeDriver {
             workspace_default_storage_size: &self.config.workspace_default_storage_size,
             workspace_storage_class: &self.config.workspace_storage_class,
             default_runtime_class_name: &self.config.default_runtime_class_name,
+            backend: self.confidential.backend,
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -7692,6 +7712,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
 #[allow(clippy::similar_names)]
 fn apply_workspace_persistence(
     pod_template: &mut serde_json::Value,
+    backend: ConfidentialBackend,
     image: &str,
     attach_image: &str,
     image_pull_policy: Option<crate::KubernetesImagePullPolicy>,
@@ -7701,10 +7722,7 @@ fn apply_workspace_persistence(
         return;
     };
 
-    let native_block = spec
-        .get("runtimeClassName")
-        .and_then(serde_json::Value::as_str)
-        == Some(NATIVE_RUNTIME_CLASS);
+    let native_block = backend == ConfidentialBackend::NativeKata;
     let mount_name = if native_block {
         let volumes = spec
             .entry("volumes")
@@ -7846,6 +7864,7 @@ struct SandboxPodParams<'a> {
     workspace_default_storage_size: &'a str,
     workspace_storage_class: &'a str,
     default_runtime_class_name: &'a str,
+    backend: ConfidentialBackend,
     /// Resolved sandbox UID for supervisor `runAsUser` and env var.
     sandbox_uid: u32,
     /// Resolved sandbox GID for PVC init container operations.
@@ -7870,6 +7889,7 @@ impl Default for SandboxPodParams<'_> {
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
             workspace_storage_class: "",
             default_runtime_class_name: "",
+            backend: ConfidentialBackend::PeerPods,
             sandbox_uid: DEFAULT_SANDBOX_UID,
             sandbox_gid: DEFAULT_SANDBOX_UID,
             boundary_port: 5500,
@@ -7947,7 +7967,7 @@ fn sandbox_to_k8s_spec(
             params.workspace_default_storage_size,
             params.workspace_storage_class,
         );
-        if params.default_runtime_class_name == NATIVE_RUNTIME_CLASS {
+        if params.backend == ConfidentialBackend::NativeKata {
             claims[0]["spec"]["volumeMode"] = serde_json::json!("Block");
         }
         root.insert("volumeClaimTemplates".to_string(), claims);
@@ -8183,6 +8203,7 @@ fn sandbox_template_to_k8s_with_validated_config(
     if inject_workspace {
         apply_workspace_persistence(
             &mut result,
+            params.backend,
             image,
             params.default_image,
             params.image_pull_policy,
@@ -9456,6 +9477,7 @@ mod tests {
         )
         .unwrap();
         Arc::new(ConfidentialProfile {
+            backend: ConfidentialBackend::PeerPods,
             store,
             initdata: GuestInitdata::load(&base).unwrap(),
             client_tls: TrustedClientTlsPaths { ca },
@@ -9735,13 +9757,15 @@ mod tests {
         let (temp, _, bindings) = attach_delete_test_workspace(&mut driver);
         let profile = Arc::get_mut(&mut driver.confidential).unwrap();
         profile.policy_generator = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deployment/runtime/agent_policy.py");
+            .join("../../deployment/openshell/libexec/openshell-confidential/agent_policy.py");
+        let runtime_class = "custom-peer";
+        driver.config.default_runtime_class_name = runtime_class.into();
         let image = format!("registry.example/agent@sha256:{}", "a".repeat(64));
         let params = SandboxPodParams {
             default_image: &image,
             sandbox_runtime_image: &image,
             sandbox_id: "sandbox-id",
-            default_runtime_class_name: "kata-remote",
+            default_runtime_class_name: runtime_class,
             sandbox_secret_name: "trusted-bootstrap",
             ..SandboxPodParams::default()
         };
@@ -9923,7 +9947,7 @@ mod tests {
             confidential: Arc::new(ConfidentialProfile {
                 #[cfg(test)]
                 _fixture: None,
-
+                backend: ConfidentialBackend::PeerPods,
                 store,
                 initdata: GuestInitdata::load(&base).unwrap(),
                 client_tls: TrustedClientTlsPaths { ca: base.clone() },
@@ -10439,7 +10463,7 @@ mod tests {
         driver.confidential = Arc::new(ConfidentialProfile {
             #[cfg(test)]
             _fixture: None,
-
+            backend: ConfidentialBackend::PeerPods,
             store,
             initdata: GuestInitdata::load(&base).unwrap(),
             client_tls: TrustedClientTlsPaths { ca: base.clone() },
@@ -13764,6 +13788,7 @@ mod tests {
 
         apply_workspace_persistence(
             &mut pod_template,
+            ConfidentialBackend::PeerPods,
             "openshell/sandbox:latest",
             "openshell/default:latest",
             Some(crate::KubernetesImagePullPolicy::IfNotPresent),
@@ -13813,13 +13838,37 @@ mod tests {
 
     #[test]
     fn native_workspace_attaches_the_device_only_to_the_storage_container() {
-        let mut pod = serde_json::json!({
-            "spec": {"runtimeClassName": "kata-qemu-tdx", "containers": [{"name": "agent"}]}
-        });
-        apply_workspace_persistence(&mut pod, "user-image", "operator-image", None, (1000, 1000));
-        let spec = &pod["spec"];
-        let attach = &spec["initContainers"][0];
-        assert_eq!(attach["name"], NATIVE_WORKSPACE_ATTACH);
+        let workload = SandboxSpec {
+            template: Some(SandboxTemplate {
+                image: "workload-image".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let params = SandboxPodParams {
+            default_image: "operator-image",
+            default_runtime_class_name: "custom-native",
+            workspace_storage_class: "block-storage",
+            backend: ConfidentialBackend::NativeKata,
+            ..Default::default()
+        };
+        let sandbox = sandbox_to_k8s_spec(Some(&workload), &params).unwrap();
+        let claim = &sandbox["spec"]["volumeClaimTemplates"][0]["spec"];
+        assert_eq!(claim["volumeMode"], "Block");
+        assert_eq!(claim["storageClassName"], "block-storage");
+        let spec = &sandbox["spec"]["podTemplate"]["spec"];
+        assert_eq!(spec["runtimeClassName"], "custom-native");
+        let init_containers = spec["initContainers"].as_array().unwrap();
+        let attach_index = init_containers
+            .iter()
+            .position(|c| c["name"] == NATIVE_WORKSPACE_ATTACH)
+            .unwrap();
+        let seed_index = init_containers
+            .iter()
+            .position(|c| c["name"] == WORKSPACE_INIT_CONTAINER_NAME)
+            .unwrap();
+        assert!(attach_index < seed_index);
+        let attach = &init_containers[attach_index];
         assert_eq!(attach["image"], "operator-image");
         assert_eq!(attach["restartPolicy"], "Always");
         assert_eq!(
@@ -13846,18 +13895,22 @@ mod tests {
             serde_json::json!(["/usr/bin/test", "-f", "/control/ready"])
         );
 
-        let seed = &spec["initContainers"][1];
+        let seed = &init_containers[seed_index];
         let agent = &spec["containers"][0];
-        assert_eq!(seed["name"], WORKSPACE_INIT_CONTAINER_NAME);
-        for consumer in [seed, agent] {
+        assert_eq!(agent["image"], "workload-image");
+        for (consumer, mount_path) in [
+            (seed, WORKSPACE_INIT_MOUNT_PATH),
+            (agent, WORKSPACE_MOUNT_PATH),
+        ] {
             assert!(consumer["volumeDevices"].is_null());
-            assert_eq!(consumer["volumeMounts"][0]["name"], NATIVE_WORKSPACE_DATA);
+            let workspace = consumer["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mount| mount["name"] == NATIVE_WORKSPACE_DATA)
+                .unwrap();
+            assert_eq!(workspace["mountPath"], mount_path);
         }
-        assert_eq!(
-            seed["volumeMounts"][0]["mountPath"],
-            WORKSPACE_INIT_MOUNT_PATH
-        );
-        assert_eq!(agent["volumeMounts"][0]["mountPath"], WORKSPACE_MOUNT_PATH);
     }
 
     #[test]
@@ -13873,6 +13926,7 @@ mod tests {
 
         apply_workspace_persistence(
             &mut pod_template,
+            ConfidentialBackend::PeerPods,
             "my-custom-image:v2",
             "openshell/default:latest",
             Some(crate::KubernetesImagePullPolicy::IfNotPresent),

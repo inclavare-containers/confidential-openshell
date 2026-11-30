@@ -31,7 +31,9 @@ pub use config::{
     KubernetesSandboxRuntimeConfig, ManagedSshIngressConfig, SharedSupervisorConfig,
     SupervisorTopology, WorkspaceMode, managed_namespace_prefix,
 };
-pub use driver::{ConfidentialDriverSettings, KubernetesComputeDriver, KubernetesDriverError};
+pub use driver::{
+    ConfidentialBackend, ConfidentialDriverSettings, KubernetesComputeDriver, KubernetesDriverError,
+};
 pub use grpc::ComputeDriverService;
 pub use openshell_core::DynamicStringAllowlist as OperatorNamespaceAllowlist;
 

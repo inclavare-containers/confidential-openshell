@@ -11,7 +11,7 @@ import (
 )
 
 func TestPeerPodHintWithoutWorkspace(t *testing.T) {
-	extension, err := os.ReadFile("../../deployment/policy/agent-policy-workload.rego")
+	extension, err := os.ReadFile(policySource("agent-policy-workload.rego"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestWorkspaceMountsUseReleasedKataRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	extension, err := os.ReadFile("../../deployment/policy/agent-policy-workload.rego")
+	extension, err := os.ReadFile(policySource("agent-policy-workload.rego"))
 	if err != nil {
 		t.Fatal(err)
 	}

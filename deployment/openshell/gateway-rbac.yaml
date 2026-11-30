@@ -50,7 +50,7 @@ metadata:
 rules:
   - apiGroups: [node.k8s.io]
     resources: [runtimeclasses]
-    resourceNames: [kata-remote, kata-qemu-tdx]
+    resourceNames: [REPLACE_WITH_RUNTIME_CLASS]
     verbs: [get]
   - apiGroups: [""]
     resources: [persistentvolumes, nodes, namespaces]

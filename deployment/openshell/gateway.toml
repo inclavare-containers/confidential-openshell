@@ -2,7 +2,7 @@
 version = 2
 
 [openshell.gateway]
-name = "confidential-ack"
+name = "openshell"
 # HOST_IP is advertised to clients and included in the TLS certificate.
 # Supervisors connect directly using server TLS and their sealed sandbox JWT.
 bind_address = "0.0.0.0:9443"
@@ -30,10 +30,10 @@ allow_unauthenticated_users = false
 signing_key_path = "/var/lib/openshell-confidential/tls/jwt/signing.pem"
 public_key_path = "/var/lib/openshell-confidential/tls/jwt/public.pem"
 kid_path = "/var/lib/openshell-confidential/tls/jwt/kid"
-gateway_id = "confidential-ack"
+gateway_id = "openshell"
 ttl_secs = 3600
 
 [openshell.drivers.confidential]
 namespace = "openshell"
 workspace_mode = "shared"
-gateway_id = "confidential-ack"
+gateway_id = "openshell"

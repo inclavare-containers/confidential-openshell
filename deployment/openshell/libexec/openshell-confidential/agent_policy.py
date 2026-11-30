@@ -20,8 +20,7 @@ import sys
 import tempfile
 
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-WORKLOAD_EXTENSION = ROOT / "deployment/policy/agent-policy-workload.rego"
+POLICY_DIR = pathlib.Path(__file__).resolve().parents[2] / "share/openshell-confidential"
 DEFAULT_OCI_VERSION = "1.3.0"
 KATA_TOOL_HASHES = {
     "genpolicy": "3f3b65d4410a86e58955c15a10c3b324fa7d41d41205064c73e5d121fe32c1d9",
@@ -46,7 +45,7 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _read_pod() -> dict:
+def _read_pod(backend: str) -> dict:
     raw = sys.stdin.buffer.read()
     try:
         pod = json.loads(raw, object_pairs_hook=_unique_pairs)
@@ -57,7 +56,7 @@ def _read_pod() -> dict:
     if "expected" in pod or "admitted" in pod:
         if set(pod) != {"expected", "admitted"}:
             raise PolicyError("policy envelope requires expected and admitted Pods")
-        return _trusted_policy_pod(pod["expected"], pod["admitted"])
+        return _trusted_policy_pod(pod["expected"], pod["admitted"], backend)
     # Direct CLI input is an operator-supplied trusted Pod. The driver always
     # supplies the envelope above; U cannot select this operator-only path.
     return pod
@@ -122,7 +121,7 @@ def _default_pod(pod: dict) -> dict:
     return result
 
 
-def _trusted_policy_pod(expected: dict, admitted: dict) -> dict:
+def _trusted_policy_pod(expected: dict, admitted: dict, backend: str) -> dict:
     """Accept only execution-preserving defaults; generate from T's input."""
     if not all(isinstance(p, dict) and isinstance(p.get("spec"), dict)
                and isinstance(p.get("metadata"), dict) for p in (expected, admitted)):
@@ -135,7 +134,7 @@ def _trusted_policy_pod(expected: dict, admitted: dict) -> dict:
             raise PolicyError("admitted Pod changed trusted labels")
     trusted = _default_pod(expected)
     actual = _default_pod(admitted)
-    if trusted["spec"].get("runtimeClassName") != "kata-qemu-tdx":
+    if backend == "peerpods":
         # PeerPods replaces container resource accounting with its VM resource.
         for container in trusted["spec"].get("containers", []) + trusted["spec"].get("initContainers", []):
             container["resources"] = {}
@@ -296,7 +295,7 @@ def _bind_policy(policy: str, names: set[str], pause_image: str, workspace_mount
 
 
 def generate(pod: dict, *, role: str, tools_dir: pathlib.Path,
-             pause_image: str, runtime_class: str = "kata-remote",
+             pause_image: str, backend: str, runtime_class: str,
              registry_ca: pathlib.Path | None = None, workspace_mounts: dict | None = None,
              oci_version: str = DEFAULT_OCI_VERSION) -> str:
     names = _validate_pod(pod, role, runtime_class)
@@ -308,8 +307,8 @@ def generate(pod: dict, *, role: str, tools_dir: pathlib.Path,
         settings_path = work / "settings.json"
         pod_path.write_text(json.dumps(_genpolicy_pod(pod, role), separators=(",", ":")) + "\n")
         rules = tools["rules.rego"].read_text()
-        if role == "workload" and runtime_class == "kata-remote":
-            rules += "\n" + WORKLOAD_EXTENSION.read_text()
+        if role == "workload" and backend == "peerpods":
+            rules += "\n" + (POLICY_DIR / "agent-policy-workload.rego").read_text()
         rules_path.write_text(_compact_rules(rules))
         settings = _settings(json.loads(tools["genpolicy-settings.json"].read_text()), pause_image, oci_version)
         settings_path.write_text(json.dumps(settings, separators=(",", ":")))
@@ -361,14 +360,15 @@ def main() -> int:
     parser.add_argument("--role", required=True, choices=("supervisor", "workload"))
     parser.add_argument("--workspace-mounts", type=json.loads, default={})
     parser.add_argument("--tools-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--runtime-class", default="kata-remote")
+    parser.add_argument("--backend", required=True, choices=("peerpods", "native-kata"))
+    parser.add_argument("--runtime-class", required=True)
     parser.add_argument("--pause-image", required=True)
     parser.add_argument("--registry-ca", type=pathlib.Path)
     parser.add_argument("--oci-version", default=os.environ.get("OPENSHELL_KATA_OCI_VERSION", DEFAULT_OCI_VERSION))
     args = parser.parse_args()
     try:
-        policy = generate(_read_pod(), role=args.role, tools_dir=args.tools_dir,
-                          runtime_class=args.runtime_class,
+        policy = generate(_read_pod(args.backend), role=args.role, tools_dir=args.tools_dir,
+                          backend=args.backend, runtime_class=args.runtime_class,
                           pause_image=args.pause_image, registry_ca=args.registry_ca, workspace_mounts=args.workspace_mounts,
                           oci_version=args.oci_version)
     except (PolicyError, KeyError, TypeError) as exc:

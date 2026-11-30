@@ -9,16 +9,25 @@ from pathlib import Path
 import re
 
 
+PLATFORM_REFERENCES = {
+    "peerpods": "ecs-tdx-platform.references.json",
+    "native-kata": "kata-tdx-platform.references.json",
+}
+SHARE_DIR = Path(__file__).resolve().parents[2] / "share/openshell-confidential"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", required=True, choices=PLATFORM_REFERENCES)
     parser.add_argument("--trustee-config", type=Path, default=Path("/etc/openshell-confidential/trustee-client.json"))
-    parser.add_argument("--references", required=True, action="append", type=Path)
+    parser.add_argument("--references", required=True, action="append", type=Path,
+                        help="boot measurement reference map (the backend selects the platform map)")
     args = parser.parse_args()
     from admin_client import AdminClient
     client = AdminClient(args.trustee_config)
     references = {}
     inputs = []
-    for path in args.references:
+    for path in [*args.references, SHARE_DIR / PLATFORM_REFERENCES[args.backend]]:
         raw = path.read_bytes()
         values = json.loads(raw)
         if not isinstance(values, dict) or not values:

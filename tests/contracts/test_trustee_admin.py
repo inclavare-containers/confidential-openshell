@@ -7,7 +7,7 @@ import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('trustee_admin', ROOT / 'deployment/trustee/admin_client.py')
+spec = importlib.util.spec_from_file_location('trustee_admin', ROOT / 'deployment/openshell/libexec/openshell-confidential/admin_client.py')
 admin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(admin)
 A = 'resource/default/bootstrap/' + 'a' * 64

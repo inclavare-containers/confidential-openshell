@@ -5,6 +5,7 @@
 //! must independently authorize both its signer and each file from verified
 //! measured initdata; fields in the binding record are not attestation claims.
 
+use crate::ConfidentialBackend;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use fs2::FileExt;
 use ring::{
@@ -186,7 +187,7 @@ pub struct BootstrapStore {
     repository: PathBuf,
     state: PathBuf,
     signing_key: PathBuf,
-    policy: Option<(PathBuf, PathBuf, PathBuf)>,
+    policy: Option<(ConfidentialBackend, PathBuf, PathBuf, PathBuf)>,
     trustee_config: Option<PathBuf>,
 }
 
@@ -251,6 +252,7 @@ impl BootstrapStore {
             kbs_policy_output,
             as_policy_output,
             None,
+            ConfidentialBackend::PeerPods,
         )
     }
 
@@ -261,6 +263,7 @@ impl BootstrapStore {
         kbs_policy_output: impl AsRef<Path>,
         as_policy_output: impl AsRef<Path>,
         trustee_config: &Path,
+        backend: ConfidentialBackend,
     ) -> Result<Self> {
         Self::open_configured(
             repository_dir,
@@ -269,6 +272,7 @@ impl BootstrapStore {
             kbs_policy_output,
             as_policy_output,
             Some(trustee_config.to_path_buf()),
+            backend,
         )
     }
 
@@ -279,10 +283,12 @@ impl BootstrapStore {
         kbs_policy_output: impl AsRef<Path>,
         as_policy_output: impl AsRef<Path>,
         trustee_config: Option<PathBuf>,
+        backend: ConfidentialBackend,
     ) -> Result<Self> {
         let mut store = Self::open(repository_dir, signing_key_path)?;
         store.trustee_config = trustee_config;
         store.policy = Some((
+            backend,
             renderer_script.as_ref().to_path_buf(),
             kbs_policy_output.as_ref().to_path_buf(),
             as_policy_output.as_ref().to_path_buf(),
@@ -1649,7 +1655,8 @@ impl BootstrapStore {
     }
 
     fn refresh_policy_with_timeout(&self, timeout: std::time::Duration) -> Result<()> {
-        let (script, output, as_output) = self.policy.as_ref().ok_or(StoreError::Policy)?;
+        let (backend, script, output, as_output) =
+            self.policy.as_ref().ok_or(StoreError::Policy)?;
         // GNU timeout terminates the renderer and its children, and reaps the
         // process even if it ignores TERM. Coreutils is part of the Ubuntu host.
         let mut command = Command::new("timeout");
@@ -1658,6 +1665,8 @@ impl BootstrapStore {
             .arg(format!("{}s", timeout.as_secs_f64()))
             .arg("python3")
             .arg(script)
+            .arg("--backend")
+            .arg(backend.as_str())
             .arg("--bindings-dir")
             .arg(self.binding_directory())
             .arg("--workspace-bindings-dir")
@@ -2454,7 +2463,7 @@ pathlib.Path(args[args.index('--output') + 1]).write_text('package policy\ndefau
             std::env::var("OPENSHELL_TEST_TRUSTEE_CONFIG").expect("isolated API config"),
         );
         let renderer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deployment/trustee/render-kbs-policy.py");
+            .join("../../deployment/openshell/libexec/openshell-confidential/render-kbs-policy.py");
         let store = BootstrapStore::open_with_trustee(
             root.join("resources"),
             root.join("signer.pk8"),
@@ -2462,6 +2471,7 @@ pathlib.Path(args[args.index('--output') + 1]).write_text('package policy\ndefau
             root.join("policy.rego"),
             root.join("as.rego"),
             &config,
+            ConfidentialBackend::PeerPods,
         )
         .unwrap();
         if std::env::var("OPENSHELL_TEST_API_ACTION").as_deref() == Ok("revoke") {
@@ -3406,7 +3416,7 @@ pathlib.Path(args[args.index('--output') + 1]).write_text('package policy\ndefau
         let renderer = std::env::var_os("KBS_POLICY_RENDERER").map_or_else(
             || {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../deployment/trustee/render-kbs-policy.py")
+                    .join("../../deployment/openshell/libexec/openshell-confidential/render-kbs-policy.py")
             },
             PathBuf::from,
         );

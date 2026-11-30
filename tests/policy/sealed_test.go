@@ -41,11 +41,11 @@ func writeBinding(t *testing.T, dir, role, generation, sandbox, key, initdata st
 	return path
 }
 
-func renderSealedPolicies(t *testing.T, dir string) (string, string) {
+func renderSealedPolicies(t *testing.T, backend, dir string) (string, string) {
 	t.Helper()
 	policy := filepath.Join(t.TempDir(), "policy.rego")
 	asPolicy := filepath.Join(t.TempDir(), "as.rego")
-	command := exec.Command("python3", "../../deployment/trustee/render-kbs-policy.py", "--bindings-dir", dir,
+	command := exec.Command("python3", "../../deployment/openshell/libexec/openshell-confidential/render-kbs-policy.py", "--backend", backend, "--bindings-dir", dir,
 		"--as-policy-output", asPolicy, "--output", policy)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("render KBS policy: %v: %s", err, output)
@@ -78,7 +78,7 @@ func TestRenderedKBSSealedPolicy(t *testing.T) {
 	approved := writeBinding(t, bindings, "workload", "g000000000000002a", "sandbox-1", "API_KEY", digest("6"))
 	otherRole := writeBinding(t, bindings, "supervisor", strings.Repeat("a", 64), "sandbox-1", "API_KEY", digest("7"))
 	stale := writeBinding(t, bindings, "workload", strings.Repeat("b", 64), "sandbox-1", "API_KEY", digest("8"))
-	policy, _ := renderSealedPolicies(t, bindings)
+	policy, _ := renderSealedPolicies(t, "peerpods", bindings)
 
 	check := func(name, resource string, claims, refs map[string]any, allowed bool) {
 		t.Helper()
@@ -124,7 +124,7 @@ func TestRenderedKBSSealedPolicy(t *testing.T) {
 func TestRenderedASPolicyRequiresActiveMeasuredInitdata(t *testing.T) {
 	bindings := t.TempDir()
 	path := writeBinding(t, bindings, "workload", strings.Repeat("a", 64), "sandbox-1", "API_KEY", digest("6"))
-	_, asPolicy := renderSealedPolicies(t, bindings)
+	_, asPolicy := renderSealedPolicies(t, "peerpods", bindings)
 	claims, refs := approvedEvidence()
 	if got := evaluate(t, asPolicy, "data.policy.configuration", claims, map[string]any{"reference": refs}); fmt.Sprint(got) != "2" {
 		t.Fatalf("approved dynamic initdata configuration = %v", got)
@@ -147,7 +147,7 @@ func TestRenderedASPolicyRequiresActiveMeasuredInitdata(t *testing.T) {
 	if err := os.Remove(filepath.Join(bindings, id+".json")); err != nil {
 		t.Fatal(err)
 	}
-	_, asPolicy = renderSealedPolicies(t, bindings)
+	_, asPolicy = renderSealedPolicies(t, "peerpods", bindings)
 	if got := evaluate(t, asPolicy, "data.policy.configuration", claims, map[string]any{"reference": refs}); fmt.Sprint(got) != "36" {
 		t.Fatalf("revoked initdata configuration = %v", got)
 	}
@@ -156,7 +156,7 @@ func TestRenderedASPolicyRequiresActiveMeasuredInitdata(t *testing.T) {
 func TestKBSNativeResourceMetadata(t *testing.T) {
 	bindings := t.TempDir()
 	resource := writeBinding(t, bindings, "workload", "generation-1", "sandbox-1", "KEY", digest("6"))
-	policy, _ := renderSealedPolicies(t, bindings)
+	policy, _ := renderSealedPolicies(t, "peerpods", bindings)
 	claims, references := approvedEvidence()
 	token := sealedToken(t, claims, references)
 	parts := strings.Split(strings.TrimPrefix(resource, "resource/"), "/")
@@ -198,7 +198,7 @@ func TestBindingRendererRejectsForgedIdentity(t *testing.T) {
 	}
 	policy := filepath.Join(t.TempDir(), "policy.rego")
 	asPolicy := filepath.Join(t.TempDir(), "as.rego")
-	command := exec.Command("python3", "../../deployment/trustee/render-kbs-policy.py", "--bindings-dir", dir,
+	command := exec.Command("python3", "../../deployment/openshell/libexec/openshell-confidential/render-kbs-policy.py", "--backend", "peerpods", "--bindings-dir", dir,
 		"--as-policy-output", asPolicy, "--output", policy)
 	if output, err := command.CombinedOutput(); err == nil {
 		t.Fatal("renderer accepted forged identity")
@@ -245,7 +245,7 @@ func TestBindingRendererRejectsInvalidCRUID(t *testing.T) {
 			}
 			outputDir := t.TempDir()
 			policy := filepath.Join(outputDir, "kbs.rego")
-			command := exec.Command("python3", "../../deployment/trustee/render-kbs-policy.py", "--bindings-dir", dir,
+			command := exec.Command("python3", "../../deployment/openshell/libexec/openshell-confidential/render-kbs-policy.py", "--backend", "peerpods", "--bindings-dir", dir,
 				"--as-policy-output", filepath.Join(outputDir, "as.rego"), "--output", policy)
 			if output, err := command.CombinedOutput(); err == nil || !strings.Contains(string(output), tc.errorText) {
 				t.Fatalf("renderer accepted invalid CR UID: err=%v output=%s", err, output)
@@ -271,7 +271,7 @@ func TestRendererScalesPastTrusteeLineLimit(t *testing.T) {
 			approved = resource
 		}
 	}
-	policy, asPolicy := renderSealedPolicies(t, bindings)
+	policy, asPolicy := renderSealedPolicies(t, "peerpods", bindings)
 	for _, path := range []string{policy, asPolicy} {
 		content, err := os.ReadFile(path)
 		if err != nil {
@@ -315,7 +315,7 @@ func TestWorkspaceBindingTracksCurrentWorkload(t *testing.T) {
 	}
 	policy := filepath.Join(t.TempDir(), "policy.rego")
 	asPolicy := filepath.Join(t.TempDir(), "as.rego")
-	command := exec.Command("python3", "../../deployment/trustee/render-kbs-policy.py", "--bindings-dir", bindings,
+	command := exec.Command("python3", "../../deployment/openshell/libexec/openshell-confidential/render-kbs-policy.py", "--backend", "peerpods", "--bindings-dir", bindings,
 		"--workspace-bindings-dir", workspaceBindings, "--as-policy-output", asPolicy, "--output", policy)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("render workspace policy: %v: %s", err, output)

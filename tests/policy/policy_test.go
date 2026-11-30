@@ -347,15 +347,14 @@ func policySource(module string) string {
 	if filepath.IsAbs(module) {
 		return filepath.Clean(module)
 	}
-	return filepath.Join("../../deployment/policy", module)
+	return filepath.Join("../../deployment/openshell/share/openshell-confidential", module)
 }
 
 func TestNativeKataAppraisal(t *testing.T) {
-	t.Setenv("OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS", "kata-qemu-tdx")
 	bindings := t.TempDir()
 	id := digest("6")
 	resource := writeBinding(t, bindings, "workload", "g000000000000002a", "sandbox-1", "API_KEY", id)
-	kbs, as := renderSealedPolicies(t, bindings)
+	kbs, as := renderSealedPolicies(t, "native-kata", bindings)
 	claims, refs := approvedEvidence()
 	body := quoteBody(claims)
 	body["mr_config_id"] = id

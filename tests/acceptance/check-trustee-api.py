@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import ssl
 import subprocess
@@ -29,7 +30,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.x509.oid import NameOID
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'deployment/trustee'))
+DEPLOYMENT = ROOT / 'deployment/openshell'
+LIBEXEC = Path('libexec/openshell-confidential')
+SHARE = Path('share/openshell-confidential')
+sys.path.insert(0, str(DEPLOYMENT / LIBEXEC))
 from admin_client import AdminClient, synchronize
 spec = importlib.util.spec_from_file_location('policy_check', Path(__file__).with_name('check-policy-denials.py'))
 h = importlib.util.module_from_spec(spec)
@@ -140,11 +144,22 @@ def check(kbs_root, as_root):
             journal = area / 'driver-private' / 'publication.json'
             synchronize(client, {resource: fixture}, policy, as_policy, journal)
             result['checks']['resource_and_as_policy_published'] = True
-            # The actual deployment reference registration path, through KBS.
+            # Register each backend's platform and boot measurements from an installed helper.
+            prefix = area / 'usr'
+            shutil.copytree(DEPLOYMENT / LIBEXEC, prefix / LIBEXEC)
+            shutil.copytree(DEPLOYMENT / SHARE, prefix / SHARE)
             refs = area / 'refs.json'
             refs.write_text(json.dumps({'measurement.test.image.sha384': ['a' * 96]}))
-            subprocess.run([sys.executable, str(ROOT / 'deployment/trustee/register-references.py'),
-                '--trustee-config', str(area / 'client.json'), '--references', str(refs)], check=True, capture_output=True)
+            for backend, platform_prefix in [('peerpods', 'measurement.ecs.'),
+                                             ('native-kata', 'measurement.kata.')]:
+                registration = subprocess.check_output(
+                    [sys.executable, str(prefix / LIBEXEC / 'register-references.py'),
+                     '--backend', backend, '--trustee-config', str(area / 'client.json'),
+                     '--references', str(refs)], cwd=area)
+                ids = set(json.loads(registration)['reference_ids'])
+                assert 'measurement.test.image.sha384' in ids
+                assert platform_prefix + 'mr_td.sha384' in ids
+                assert all(name.startswith(platform_prefix) for name in ids - {'measurement.test.image.sha384'})
             result['checks']['rvps_register_readback'] = True
             recipient = rsa.generate_private_key(public_exponent=65537, key_size=2048)
             nums = recipient.public_key().public_numbers()

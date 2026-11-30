@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 from pathlib import Path
@@ -87,10 +88,16 @@ def run(binary, kbs_rootfs, as_binary, as_rootfs):
             raise RuntimeError("stress fixture lacks required binding or digest diversity")
         kbs = area / "kbs.rego"
         attestation = area / "as.rego"
-        subprocess.run(["python3", str(HERE.parents[1] / "deployment/trustee/render-kbs-policy.py"),
-                        "--bindings-dir", str(bindings), "--workspace-bindings-dir", str(workspace),
+        deployment = HERE.parents[1] / "deployment/openshell"
+        libexec = Path("libexec/openshell-confidential")
+        share = Path("share/openshell-confidential")
+        prefix = area / "usr"
+        shutil.copytree(deployment / libexec, prefix / libexec)
+        shutil.copytree(deployment / share, prefix / share)
+        subprocess.run(["python3", str(prefix / libexec / "render-kbs-policy.py"),
+                        "--backend", "peerpods", "--bindings-dir", str(bindings), "--workspace-bindings-dir", str(workspace),
                         "--as-policy-output", str(attestation), "--output", str(kbs)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                       cwd=area, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         line_lengths = [max(map(len, path.read_text().splitlines())) for path in (kbs, attestation)]
         if any(length >= 1024 for length in line_lengths):
             raise RuntimeError("rendered policy exceeds Trustee 0.22 line limit")

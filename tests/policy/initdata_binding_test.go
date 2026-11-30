@@ -11,7 +11,7 @@ func TestInitdataEventDigestBinding(t *testing.T) {
 	dir := t.TempDir()
 	first := writeBinding(t, dir, "workload", "generation-1", "sandbox-1", "KEY", digest("6"))
 	second := writeBinding(t, dir, "supervisor", "generation-2", "sandbox-2", "KEY", digest("7"))
-	kbs, as := renderSealedPolicies(t, dir)
+	kbs, as := renderSealedPolicies(t, "peerpods", dir)
 	claims, refs := approvedEvidence()
 	refs["AA.eventlog.InitData"] = []any{digest("6"), digest("7")}
 	refs["AA.eventlog.InitData.sha384"] = map[string]any{

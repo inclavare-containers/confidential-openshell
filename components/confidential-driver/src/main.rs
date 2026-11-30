@@ -12,7 +12,7 @@ use openshell_core::VERSION;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_core::sandbox_env::SupervisorOtlpArgs;
 use openshell_driver_confidential_kubernetes::{
-    ComputeDriverService, ConfidentialDriverSettings, DEFAULT_GATEWAY_ID,
+    ComputeDriverService, ConfidentialBackend, ConfidentialDriverSettings, DEFAULT_GATEWAY_ID,
     DEFAULT_SANDBOX_SERVICE_ACCOUNT_NAME, KubernetesComputeConfig, KubernetesComputeDriver,
     KubernetesImagePullPolicy, KubernetesSandboxRuntimeConfig, ManagedSshIngressConfig,
     WorkspaceMode,
@@ -23,6 +23,10 @@ use openshell_driver_confidential_kubernetes::{
 #[command(version = VERSION)]
 #[allow(clippy::struct_excessive_bools)]
 struct Args {
+    /// Confidential guest backend.
+    #[arg(long, env = "OPENSHELL_CONFIDENTIAL_BACKEND", value_enum)]
+    backend: ConfidentialBackend,
+
     /// `RuntimeClass` backed by an attested confidential guest for both Pods.
     #[arg(long, env = "OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS")]
     confidential_runtime_class: String,
@@ -358,6 +362,7 @@ async fn main() -> Result<()> {
         },
         shutdown_rx,
         ConfidentialDriverSettings {
+            backend: args.backend,
             initdata_base: args.guest_initdata_base,
             client_tls_ca: args.confidential_client_tls_ca,
             policy_generator: args.kata_policy_generator,
@@ -418,11 +423,13 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    fn required_args() -> &'static [&'static str] {
-        &[
+    fn required_args(backend: &'static str, runtime_class: &'static str) -> Vec<&'static str> {
+        vec![
             "openshell-driver-confidential-kubernetes",
+            "--backend",
+            backend,
             "--confidential-runtime-class",
-            "kata-confidential",
+            runtime_class,
             "--trustee-config",
             "/tmp/trustee-client.json",
             "--guest-initdata-base",
@@ -449,8 +456,25 @@ mod tests {
     }
 
     #[test]
+    fn backend_is_independent_of_the_runtime_class_name() {
+        for (value, runtime_class, backend) in [
+            ("peerpods", "custom-peer", ConfidentialBackend::PeerPods),
+            (
+                "native-kata",
+                "custom-native",
+                ConfidentialBackend::NativeKata,
+            ),
+        ] {
+            let args = Args::try_parse_from(required_args(value, runtime_class)).unwrap();
+            assert_eq!(args.backend, backend);
+            assert_eq!(args.confidential_runtime_class, runtime_class);
+        }
+    }
+
+    #[test]
     fn bootstrap_timeout_arguments_reject_invalid_values() {
-        let defaults = Args::try_parse_from(required_args()).unwrap();
+        let argv = || required_args("peerpods", "kata-confidential").into_iter();
+        let defaults = Args::try_parse_from(argv()).unwrap();
         assert_eq!(defaults.runtime_bootstrap_grace_seconds, 300);
         assert!(defaults.sandbox_attach_request_timeout_seconds.is_none());
         for flag in [
@@ -458,15 +482,10 @@ mod tests {
             "--sandbox-attach-request-timeout-seconds",
         ] {
             for value in ["0", "86401", "invalid"] {
-                assert!(
-                    Args::try_parse_from(required_args().iter().copied().chain([flag, value]))
-                        .is_err()
-                );
+                assert!(Args::try_parse_from(argv().chain([flag, value])).is_err());
             }
             for value in ["1", "900", "86400"] {
-                let args =
-                    Args::try_parse_from(required_args().iter().copied().chain([flag, value]))
-                        .unwrap();
+                let args = Args::try_parse_from(argv().chain([flag, value])).unwrap();
                 let seconds = value.parse::<u64>().unwrap();
                 if flag == "--runtime-bootstrap-grace-seconds" {
                     assert_eq!(args.runtime_bootstrap_grace_seconds, seconds);
@@ -481,12 +500,16 @@ mod tests {
 
     #[test]
     fn accepts_gateway_otlp_configuration() {
-        let args = Args::try_parse_from(required_args().iter().copied().chain([
-            "--otlp-endpoint",
-            "http://collector.example:4317",
-            "--gateway-name",
-            "kubernetes-dev",
-        ]))
+        let args = Args::try_parse_from(
+            required_args("peerpods", "kata-confidential")
+                .into_iter()
+                .chain([
+                    "--otlp-endpoint",
+                    "http://collector.example:4317",
+                    "--gateway-name",
+                    "kubernetes-dev",
+                ]),
+        )
         .expect("OTLP endpoint should parse");
 
         assert_eq!(

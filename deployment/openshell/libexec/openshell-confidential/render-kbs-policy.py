@@ -17,8 +17,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX96 = re.compile(r"[0-9a-f]{96}\Z")
 GENERATION = re.compile(r"[a-z0-9-]{1,64}\Z")
 KEY = re.compile(r"[A-Za-z0-9_.-]+\Z")
-TEMPLATE = Path(__file__).resolve().parent.parent / "policy" / "kbs-sealed.rego"
-AS_TEMPLATE = Path(__file__).resolve().parent.parent / "policy" / "tdx-podvm.rego"
+POLICY_DIR = Path(__file__).resolve().parents[2] / "share/openshell-confidential"
 REGORUS_MAX_COLUMN = 1024
 
 
@@ -147,7 +146,8 @@ def require_supported_line_lengths(policy: str, description: str) -> None:
         raise ValueError(f"{description} exceeds Trustee's Rego line limit")
 
 
-def render(bindings_dir: Path, output: Path, as_output: Path, workspace_bindings_dir: Path = None) -> None:
+def render(bindings_dir: Path, output: Path, as_output: Path, backend: str,
+           workspace_bindings_dir: Path = None) -> None:
     directory = bindings_dir.lstat()
     if not stat.S_ISDIR(directory.st_mode):
         raise ValueError(f"bindings path is not a directory: {bindings_dir}")
@@ -170,10 +170,10 @@ def render(bindings_dir: Path, output: Path, as_output: Path, workspace_bindings
             if resource_path in bindings:
                 raise ValueError(f"duplicate binding: {resource_path}")
             bindings[resource_path] = binding
-    native_kata = os.environ.get("OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS") == "kata-qemu-tdx"
-    as_source = AS_TEMPLATE.with_name("tdx-kata.rego") if native_kata else AS_TEMPLATE
+    native_kata = backend == "native-kata"
+    as_source = POLICY_DIR / ("tdx-kata.rego" if native_kata else "tdx-podvm.rego")
     active_digests = sorted({binding["initdata_sha384"] for binding in bindings.values()})
-    policy = TEMPLATE.read_text() + "\nbindings := " + json.dumps(bindings, sort_keys=True, indent=2) + "\n"
+    policy = (POLICY_DIR / "kbs-sealed.rego").read_text() + "\nbindings := " + json.dumps(bindings, sort_keys=True, indent=2) + "\n"
     as_policy = as_source.read_text() + "\napproved_initdata := " + json.dumps(active_digests, indent=2) + "\n"
     if native_kata:
         policy += "native_kata := true\n"
@@ -192,6 +192,7 @@ def render(bindings_dir: Path, output: Path, as_output: Path, workspace_bindings
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", required=True, choices=("peerpods", "native-kata"))
     parser.add_argument("--bindings-dir", required=True, type=Path)
     parser.add_argument("--workspace-bindings-dir", type=Path)
     parser.add_argument("--as-policy-output", required=True, type=Path)
@@ -200,7 +201,7 @@ def main() -> None:
     parser.add_argument("--resources-dir", type=Path)
     parser.add_argument("--publication-journal", type=Path)
     args = parser.parse_args()
-    render(args.bindings_dir, args.output, args.as_policy_output, args.workspace_bindings_dir)
+    render(args.bindings_dir, args.output, args.as_policy_output, args.backend, args.workspace_bindings_dir)
     if args.trustee_config:
         if not args.resources_dir or not args.publication_journal:
             parser.error("API publication requires resources-dir and publication-journal")
