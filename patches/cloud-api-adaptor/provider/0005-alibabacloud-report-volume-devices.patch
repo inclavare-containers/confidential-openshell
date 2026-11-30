@@ -1,0 +1,346 @@
+From 54c74a3cb60a3bcb5e67731e7483284746aad937 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:56:32 +0800
+Subject: [PATCH] alibabacloud: report guest paths by attached disk serial
+
+Use the ECS serial for each disk attached to the target instance.
+Choose the by-id prefix using the configured instance type's NVMe
+support and report the paths through VolumeDevices.
+
+Proposed for upstream with retained disk attachment.
+Related: cloud-api-adaptor #3297.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ src/cloud-providers/alibabacloud/provider.go  | 42 +++++-------
+ src/cloud-providers/alibabacloud/volumes.go   | 47 +++++++------
+ .../alibabacloud/volumes_test.go              | 66 +++++++++++++++++--
+ 3 files changed, 106 insertions(+), 49 deletions(-)
+
+diff --git a/src/cloud-providers/alibabacloud/provider.go b/src/cloud-providers/alibabacloud/provider.go
+index 43576670..66b82762 100644
+--- a/src/cloud-providers/alibabacloud/provider.go
++++ b/src/cloud-providers/alibabacloud/provider.go
+@@ -112,9 +112,10 @@ type vpcClient interface {
+ 
+ type alibabaCloudProvider struct {
+ 	// Make ecsClient a mockable interface
+-	ecsClient     ecsClient
+-	vpcClient     vpcClient
+-	serviceConfig *Config
++	ecsClient         ecsClient
++	vpcClient         vpcClient
++	serviceConfig     *Config
++	nvmeInstanceTypes map[string]bool
+ 
+ 	// instanceId to instance Resources
+ 	eipsMu sync.Mutex
+@@ -350,7 +351,8 @@ func (p *alibabaCloudProvider) CreateInstance(ctx context.Context, podName, sand
+ 	}
+ 	logger.Printf("Instance %s is ready.", instanceID)
+ 
+-	if err := p.attachDataDisks(ctx, instanceID, spec.Volumes); err != nil {
++	instance.VolumeDevices, err = p.attachDataDisks(ctx, instanceID, spec.Volumes, p.nvmeInstanceTypes[instanceType])
++	if err != nil {
+ 		return instance, fmt.Errorf("attaching Alibaba Cloud data disks: %w", err)
+ 	}
+ 
+@@ -539,15 +541,19 @@ func (p *alibabaCloudProvider) updateInstanceTypeSpecList() error {
+ 
+ 	// Create a list of instancetypespec
+ 	var instanceTypeSpecList []provider.InstanceTypeSpec
++	p.nvmeInstanceTypes = make(map[string]bool, len(instanceTypes))
+ 
+ 	// Iterate over the instance types and populate the instanceTypeSpecList
+ 	for _, instanceType := range instanceTypes {
+-		vcpus, memory, gpuCount, err := p.getInstanceTypeInformation(instanceType)
++		info, err := p.getInstanceTypeInformation(instanceType)
+ 		if err != nil {
+ 			return err
+ 		}
+-		instanceTypeSpecList = append(instanceTypeSpecList,
+-			provider.InstanceTypeSpec{InstanceType: instanceType, VCPUs: vcpus, Memory: memory, GPUs: gpuCount})
++		p.nvmeInstanceTypes[instanceType] = tea.StringValue(info.NvmeSupport) == "required"
++		instanceTypeSpecList = append(instanceTypeSpecList, provider.InstanceTypeSpec{
++			InstanceType: instanceType, VCPUs: int64(*info.CpuCoreCount),
++			Memory: int64(*info.MemorySize * 1024), GPUs: int64(*info.GPUAmount),
++		})
+ 	}
+ 
+ 	// Sort the instanceTypeSpecList and update the serviceConfig
+@@ -556,31 +562,19 @@ func (p *alibabaCloudProvider) updateInstanceTypeSpecList() error {
+ 	return nil
+ }
+ 
+-// Add a method to retrieve cpu, memory, and storage from the instance type
+-func (p *alibabaCloudProvider) getInstanceTypeInformation(instanceType string) (vcpu int64, memory int64,
+-	gpuCount int64, err error) {
+-
+-	types := []string{instanceType}
+-	// Get the instance type information from the instance type using ECS API
++func (p *alibabaCloudProvider) getInstanceTypeInformation(instanceType string) (*ecs.DescribeInstanceTypesResponseBodyInstanceTypesInstanceType, error) {
+ 	req := &ecs.DescribeInstanceTypesRequest{
+-		InstanceTypes: tea.StringSlice(types),
++		InstanceTypes: tea.StringSlice([]string{instanceType}),
+ 	}
+-	// Get the instance type information from the instance type using AlibabaCloud API
+ 	result, err := p.ecsClient.DescribeInstanceTypes(req)
+ 	if err != nil {
+-		return 0, 0, 0, err
++		return nil, err
+ 	}
+ 
+-	// Get the vcpu, memory and gpu from the result
+ 	if len(result.Body.InstanceTypes.InstanceType) > 0 {
+-		instanceInfo := result.Body.InstanceTypes.InstanceType[0]
+-		vcpu = int64(*instanceInfo.CpuCoreCount)
+-		memory = int64(*instanceInfo.MemorySize * 1024)
+-
+-		return vcpu, memory, int64(*instanceInfo.GPUAmount), nil
++		return result.Body.InstanceTypes.InstanceType[0], nil
+ 	}
+-	return 0, 0, 0, fmt.Errorf("instance type %s not found", instanceType)
+-
++	return nil, fmt.Errorf("instance type %s not found", instanceType)
+ }
+ 
+ // Add a method to get public IP address of the instance
+diff --git a/src/cloud-providers/alibabacloud/volumes.go b/src/cloud-providers/alibabacloud/volumes.go
+index 76132d5e..7f5979df 100644
+--- a/src/cloud-providers/alibabacloud/volumes.go
++++ b/src/cloud-providers/alibabacloud/volumes.go
+@@ -22,25 +22,29 @@ const (
+ 	dataDiskPollInterval      = 2 * time.Second
+ )
+ 
+-func (p *alibabaCloudProvider) attachDataDisks(ctx context.Context, instanceID string, volumes []provider.CloudVolume) error {
++func (p *alibabaCloudProvider) attachDataDisks(ctx context.Context, instanceID string, volumes []provider.CloudVolume, nvme bool) (map[string]string, error) {
+ 	if len(volumes) == 0 {
+-		return nil
++		return nil, nil
+ 	}
+ 	if err := p.waitForAttachableInstance(ctx, instanceID); err != nil {
+-		return err
++		return nil, err
+ 	}
+ 
+-	attached := make(map[string]bool)
++	devices := make(map[string]string)
++	prefix := "/dev/disk/by-id/virtio-"
++	if nvme {
++		prefix = "/dev/disk/by-id/nvme-Alibaba_Cloud_Elastic_Block_Storage_"
++	}
+ 	for _, volume := range volumes {
+ 		diskID := volume.DiskID
+-		if attached[diskID] {
++		if _, attached := devices[diskID]; attached {
+ 			continue
+ 		}
+-		if err := p.waitForDataDisk(ctx, diskID, "Available", ""); err != nil {
+-			return fmt.Errorf("wait for disk %s to become available: %w", diskID, err)
++		if _, err := p.waitForDataDisk(ctx, diskID, "Available", ""); err != nil {
++			return nil, fmt.Errorf("wait for disk %s to become available: %w", diskID, err)
+ 		}
+ 		if err := ctx.Err(); err != nil {
+-			return err
++			return nil, err
+ 		}
+ 		request := &ecs.AttachDiskRequest{
+ 			InstanceId:         tea.String(instanceID),
+@@ -49,15 +53,20 @@ func (p *alibabaCloudProvider) attachDataDisks(ctx context.Context, instanceID s
+ 			Bootable:           tea.Bool(false),
+ 		}
+ 		if _, err := p.ecsClient.AttachDisk(request); err != nil {
+-			return fmt.Errorf("attach disk %s: %w", diskID, err)
++			return nil, fmt.Errorf("attach disk %s: %w", diskID, err)
++		}
++		disk, err := p.waitForDataDisk(ctx, diskID, "In_use", instanceID)
++		if err != nil {
++			return nil, fmt.Errorf("wait for disk %s to attach: %w", diskID, err)
+ 		}
+-		if err := p.waitForDataDisk(ctx, diskID, "In_use", instanceID); err != nil {
+-			return fmt.Errorf("wait for disk %s to attach: %w", diskID, err)
++		serial := tea.StringValue(disk.SerialNumber)
++		if serial == "" {
++			return nil, fmt.Errorf("disk %s has no serial number", diskID)
+ 		}
+-		attached[diskID] = true
++		devices[diskID] = prefix + serial
+ 		logger.Printf("Attached data disk %s to instance %s", diskID, instanceID)
+ 	}
+-	return nil
++	return devices, nil
+ }
+ 
+ // RunInstances can become queryable before it is ready for AttachDisk.
+@@ -84,7 +93,7 @@ func (p *alibabaCloudProvider) waitForAttachableInstance(ctx context.Context, in
+ 	}
+ }
+ 
+-func (p *alibabaCloudProvider) waitForDataDisk(ctx context.Context, diskID, status, instanceID string) error {
++func (p *alibabaCloudProvider) waitForDataDisk(ctx context.Context, diskID, status, instanceID string) (*ecs.DescribeDisksResponseBodyDisksDisk, error) {
+ 	ctx, cancel := context.WithTimeout(ctx, dataDiskStateTimeout)
+ 	defer cancel()
+ 	encodedIDs, _ := json.Marshal([]string{diskID})
+@@ -93,23 +102,23 @@ func (p *alibabaCloudProvider) waitForDataDisk(ctx context.Context, diskID, stat
+ 	}
+ 	for {
+ 		if err := ctx.Err(); err != nil {
+-			return err
++			return nil, err
+ 		}
+ 		response, err := p.describeDataDisks(ctx, request)
+ 		if err != nil {
+-			return err
++			return nil, err
+ 		}
+ 		if response == nil || response.Body == nil || response.Body.Disks == nil {
+-			return fmt.Errorf("describe disk %s returned an incomplete response", diskID)
++			return nil, fmt.Errorf("describe disk %s returned an incomplete response", diskID)
+ 		}
+ 		for _, disk := range response.Body.Disks.Disk {
+ 			if disk != nil && tea.StringValue(disk.DiskId) == diskID &&
+ 				tea.StringValue(disk.Status) == status && tea.StringValue(disk.InstanceId) == instanceID {
+-				return nil
++				return disk, nil
+ 			}
+ 		}
+ 		if err := waitForDataDiskPoll(ctx); err != nil {
+-			return err
++			return nil, err
+ 		}
+ 	}
+ }
+diff --git a/src/cloud-providers/alibabacloud/volumes_test.go b/src/cloud-providers/alibabacloud/volumes_test.go
+index c1f335f0..05d050a8 100644
+--- a/src/cloud-providers/alibabacloud/volumes_test.go
++++ b/src/cloud-providers/alibabacloud/volumes_test.go
+@@ -30,6 +30,8 @@ type fakeVolumeECSClient struct {
+ 	attachError     func(string) error
+ 	diskHook        func(*ecs.DescribeDisksResponseBodyDisksDisk)
+ 	diskQueries     int
++	diskDecoys      []*ecs.DescribeDisksResponseBodyDisksDisk
++	nvmeSupport     string
+ }
+ 
+ func newFakeVolumeProvider(t *testing.T) (*alibabaCloudProvider, *fakeVolumeECSClient) {
+@@ -51,6 +53,23 @@ func (f *fakeVolumeECSClient) DescribeInstanceAttribute(*ecs.DescribeInstanceAtt
+ 	}
+ 	return &ecs.DescribeInstanceAttributeResponse{Body: &ecs.DescribeInstanceAttributeResponseBody{
+ 		Status: tea.String(f.instanceStatus),
++		VpcAttributes: &ecs.DescribeInstanceAttributeResponseBodyVpcAttributes{
++			PrivateIpAddress: &ecs.DescribeInstanceAttributeResponseBodyVpcAttributesPrivateIpAddress{
++				IpAddress: tea.StringSlice([]string{"192.0.2.1"}),
++			},
++		},
++	}}, nil
++}
++
++func (f *fakeVolumeECSClient) DescribeInstanceTypes(*ecs.DescribeInstanceTypesRequest) (*ecs.DescribeInstanceTypesResponse, error) {
++	info := &ecs.DescribeInstanceTypesResponseBodyInstanceTypesInstanceType{
++		NvmeSupport:  tea.String(f.nvmeSupport),
++		CpuCoreCount: tea.Int32(4), MemorySize: tea.Float32(16), GPUAmount: tea.Int32(0),
++	}
++	return &ecs.DescribeInstanceTypesResponse{Body: &ecs.DescribeInstanceTypesResponseBody{
++		InstanceTypes: &ecs.DescribeInstanceTypesResponseBodyInstanceTypes{
++			InstanceType: []*ecs.DescribeInstanceTypesResponseBodyInstanceTypesInstanceType{info},
++		},
+ 	}}, nil
+ }
+ 
+@@ -84,19 +103,20 @@ func (f *fakeVolumeECSClient) DescribeDisksWithOptions(request *ecs.DescribeDisk
+ 	if instanceID, found := f.attached[ids[0]]; found {
+ 		disk.InstanceId = tea.String(instanceID)
+ 		disk.Status = tea.String("In_use")
++		disk.SerialNumber = tea.String("serial-" + ids[0])
+ 	}
+ 	if f.diskHook != nil {
+ 		f.diskHook(disk)
+ 	}
+ 	return &ecs.DescribeDisksResponse{Body: &ecs.DescribeDisksResponseBody{
+-		Disks: &ecs.DescribeDisksResponseBodyDisks{Disk: []*ecs.DescribeDisksResponseBodyDisksDisk{disk}},
++		Disks: &ecs.DescribeDisksResponseBodyDisks{Disk: append(f.diskDecoys, disk)},
+ 	}}, nil
+ }
+ 
+ func TestAttachAlibabaDataDisks(t *testing.T) {
+ 	p, client := newFakeVolumeProvider(t)
+ 	volumes := []provider.CloudVolume{{DiskID: "d-one"}, {DiskID: "d-two"}, {DiskID: "d-one"}}
+-	if err := p.attachDataDisks(context.Background(), "i-peerpod", volumes); err != nil {
++	if _, err := p.attachDataDisks(context.Background(), "i-peerpod", volumes, false); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if len(client.attachRequests) != 2 || client.diskQueries != 4 {
+@@ -134,7 +154,7 @@ func TestAttachAlibabaDataDisksWaitsForReadyStates(t *testing.T) {
+ 				disk.Status = tea.String("Attaching")
+ 			}
+ 		}
+-		if err := p.attachDataDisks(t.Context(), "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}}); err != nil {
++		if _, err := p.attachDataDisks(t.Context(), "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}}, false); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		if client.instanceQueries != 2 || client.diskQueries != 5 || len(client.attachRequests) != 1 {
+@@ -147,7 +167,7 @@ func TestAttachAlibabaDataDisksTimesOutWhileOldInstanceOwnsDisk(t *testing.T) {
+ 	synctest.Test(t, func(t *testing.T) {
+ 		p, client := newFakeVolumeProvider(t)
+ 		client.attached["d-one"] = "i-old"
+-		err := p.attachDataDisks(t.Context(), "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}})
++		_, err := p.attachDataDisks(t.Context(), "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}}, false)
+ 		if !errors.Is(err, context.DeadlineExceeded) || len(client.attachRequests) != 0 {
+ 			t.Fatalf("error=%v, attachments=%d", err, len(client.attachRequests))
+ 		}
+@@ -170,7 +190,7 @@ func TestAttachAlibabaDataDisksCancelsPendingReleaseQuery(t *testing.T) {
+ 			<-started
+ 			cancel()
+ 		}()
+-		err := p.attachDataDisks(ctx, "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}})
++		_, err := p.attachDataDisks(ctx, "i-peerpod", []provider.CloudVolume{{DiskID: "d-one"}}, false)
+ 		if !errors.Is(err, context.Canceled) || len(client.attachRequests) != 0 {
+ 			t.Fatalf("error=%v, attachments=%d", err, len(client.attachRequests))
+ 		}
+@@ -198,10 +218,44 @@ func TestCreateInstanceReturnsInstanceWhenDiskAttachFails(t *testing.T) {
+ 
+ func TestAttachAlibabaDataDisksWithoutVolumes(t *testing.T) {
+ 	p, client := newFakeVolumeProvider(t)
+-	if err := p.attachDataDisks(context.Background(), "i-peerpod", nil); err != nil {
++	if _, err := p.attachDataDisks(context.Background(), "i-peerpod", nil, false); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if client.instanceQueries != 0 || len(client.attachRequests) != 0 || client.diskQueries != 0 {
+ 		t.Fatal("volume-free instance should not enter attachment flow")
+ 	}
+ }
++
++func TestCreateInstanceReportsVolumeDevices(t *testing.T) {
++	for _, test := range []struct {
++		nvmeSupport, prefix string
++	}{
++		{"required", "/dev/disk/by-id/nvme-Alibaba_Cloud_Elastic_Block_Storage_"},
++		{"unsupported", "/dev/disk/by-id/virtio-"},
++	} {
++		t.Run(test.nvmeSupport, func(t *testing.T) {
++			p, client := newFakeVolumeProvider(t)
++			client.nvmeSupport = test.nvmeSupport
++			client.diskDecoys = []*ecs.DescribeDisksResponseBodyDisksDisk{
++				{DiskId: tea.String("d-one"), Status: tea.String("In_use"), InstanceId: tea.String("i-old"), SerialNumber: tea.String("old-serial")},
++				{DiskId: tea.String("d-other"), Status: tea.String("In_use"), InstanceId: tea.String("i-peerpod"), SerialNumber: tea.String("other-serial")},
++			}
++			if err := p.updateInstanceTypeSpecList(); err != nil {
++				t.Fatal(err)
++			}
++			spec := provider.InstanceTypeSpec{
++				Volumes: []provider.CloudVolume{{DiskID: "d-one"}, {DiskID: "d-two"}},
++			}
++			instance, err := p.CreateInstance(t.Context(), "pod", "sandbox", &cloudinit.CloudConfig{}, spec)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for _, volume := range spec.Volumes {
++				want := test.prefix + "serial-" + volume.DiskID
++				if got := instance.VolumeDevices[volume.DiskID]; got != want {
++					t.Errorf("device for %s = %q, want %q", volume.DiskID, got, want)
++				}
++			}
++		})
++	}
++}
