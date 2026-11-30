@@ -753,7 +753,6 @@ pub struct ConfidentialDriverSettings {
     pub kbs_policy_output: PathBuf,
     pub as_policy_output: PathBuf,
     pub trustee_config: PathBuf,
-    pub attestation_reports: bool,
 }
 
 /// Use the gateway's native TLS endpoint; its CA and scoped launch JWT are sealed.
@@ -787,8 +786,6 @@ fn validate_confidential_gateway_endpoint(endpoint: &str) -> Result<(), Kubernet
 struct ConfidentialProfile {
     #[cfg(test)]
     _fixture: Option<tempfile::TempDir>,
-    reports: Option<Arc<crate::attestation::Reports>>,
-
     store: BootstrapStore,
     initdata: GuestInitdata,
     client_tls: TrustedClientTlsPaths,
@@ -1586,10 +1583,6 @@ impl KubernetesComputeDriver {
         let confidential = Arc::new(ConfidentialProfile {
             #[cfg(test)]
             _fixture: None,
-            reports: confidential_settings.attestation_reports.then(|| {
-                crate::attestation::Reports::new(confidential_settings.trustee_config.clone())
-            }),
-
             initdata: GuestInitdata::load(&confidential_settings.initdata_base)
                 .and_then(|base| match &confidential_settings.policy_registry_ca {
                     Some(ca) => base.with_registry_ca(ca),
@@ -2358,43 +2351,6 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    async fn sandbox_with_attestation(
-        &self,
-        client: &Client,
-        namespace: &str,
-        obj: DynamicObject,
-    ) -> Result<(String, Sandbox), String> {
-        let uid = obj.metadata.uid.clone().unwrap_or_default();
-        let should_run = sandbox_runtime_should_run(&obj);
-        let (name, mut sandbox) =
-            sandbox_from_object_with_sandbox_runtime_readiness(client, namespace, obj).await?;
-        if let Some(status) = sandbox.status.as_mut() {
-            // These names are owned by T, even when the optional feature is off.
-            status
-                .conditions
-                .retain(|c| !crate::attestation::RESERVED_TYPES.contains(&c.r#type.as_str()));
-            if let Some(reports) = &self.confidential.reports {
-                let profile = self.confidential.clone();
-                let id = sandbox.id.clone();
-                let namespace = namespace.to_owned();
-                let binding_uid = uid.clone();
-                let bindings = tokio::task::spawn_blocking(move || {
-                    profile
-                        .store
-                        .attestation_bindings(&id, &namespace, &binding_uid)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok);
-                status.conditions.extend(
-                    reports
-                        .conditions(&sandbox.id, &uid, bindings.as_deref(), should_run)
-                        .await,
-                );
-            }
-        }
-        Ok((name, sandbox))
-    }
     fn select_owned_sandbox(
         &self,
         sandbox_id: &str,
@@ -2563,7 +2519,7 @@ impl KubernetesComputeDriver {
                     .namespace
                     .clone()
                     .unwrap_or_else(|| self.config.namespace.clone());
-                self.sandbox_with_attestation(&self.client, &ns, obj)
+                sandbox_from_object_with_sandbox_runtime_readiness(&self.client, &ns, obj)
                     .await
                     .map(|(_, sandbox)| Some(sandbox))
             }
@@ -2616,7 +2572,9 @@ impl KubernetesComputeDriver {
                         .namespace
                         .clone()
                         .unwrap_or_else(|| self.config.namespace.clone());
-                    match self.sandbox_with_attestation(&self.client, &ns, obj).await {
+                    match sandbox_from_object_with_sandbox_runtime_readiness(&self.client, &ns, obj)
+                        .await
+                    {
                         Ok((_, sandbox)) => sandboxes.push(sandbox),
                         Err(err) => {
                             warn!(object_name = %name, error = %err, "skipping unrecognized Sandbox in list");
@@ -5968,7 +5926,6 @@ impl KubernetesComputeDriver {
         &self,
         tx: mpsc::Sender<Result<WatchSandboxesEvent, KubernetesDriverError>>,
     ) {
-        self.spawn_attestation_report_updates(tx.clone());
         let driver = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(SANDBOX_RUNTIME_RECONCILE_INTERVAL);
@@ -5995,62 +5952,6 @@ impl KubernetesComputeDriver {
                 }
             }
         });
-    }
-
-    fn spawn_attestation_report_updates(
-        &self,
-        tx: mpsc::Sender<Result<WatchSandboxesEvent, KubernetesDriverError>>,
-    ) {
-        let Some(reports) = self.confidential.reports.as_ref() else {
-            return;
-        };
-        let mut changes = reports.subscribe();
-        // Reports owns its polling. Only changed conditions request a fresh snapshot;
-        // the existing 30-second reconcile remains the recovery path for lost events.
-        // Publish every notification: other watch producers can change the public
-        // snapshot, so a publisher-local last-sent cache cannot safely deduplicate it.
-        let driver = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    change = changes.recv() => {
-                        match change {
-                            Ok(id) => {
-                                let sandbox = match driver.get_sandbox(&id).await {
-                                    Ok(Some(sandbox)) => sandbox,
-                                    Ok(None) => {
-                                        driver.forget_attestation(&id).await;
-                                        continue;
-                                    }
-                                    Err(error) => {
-                                        warn!(sandbox_id = %id, %error, "could not publish attestation update; periodic reconcile will retry");
-                                        continue;
-                                    }
-                                };
-                                if tx.send(Ok(WatchSandboxesEvent {
-                                    payload: Some(watch_sandboxes_event::Payload::Sandbox(
-                                        WatchSandboxesSandboxEvent { sandbox: Some(sandbox) },
-                                    )),
-                                })).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                // The next normal reconcile republishes all current results.
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                        }
-                    }
-                    () = tx.closed() => return,
-                }
-            }
-        });
-    }
-
-    async fn forget_attestation(&self, sandbox_id: &str) {
-        if let Some(reports) = self.confidential.reports.as_ref() {
-            reports.forget(sandbox_id).await;
-        }
     }
 
     // Kept `async` to match the gRPC handler signature in `grpc.rs`, which awaits this method.
@@ -6085,7 +5986,6 @@ impl KubernetesComputeDriver {
         let (tx, rx) = mpsc::channel(256);
         self.spawn_sandbox_runtime_periodic_reconcile(tx.clone());
         let readiness_client = self.watch_client.clone();
-        let driver = self.clone();
 
         tokio::spawn(async move {
             let mut sandbox_name_to_id = std::collections::HashMap::<String, String>::new();
@@ -6095,7 +5995,7 @@ impl KubernetesComputeDriver {
                 tokio::select! {
                     event = sandbox_stream.next() => match event {
                         Some(Event::Apply(obj) | Event::InitApply(obj)) => {
-                            if let Ok((kube_name, sandbox)) = driver.sandbox_with_attestation(&readiness_client, &namespace, obj).await {
+                            if let Ok((kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, &namespace, obj).await {
                                 update_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &kube_name, &sandbox);
                                 let event = WatchSandboxesEvent {
                                     payload: Some(watch_sandboxes_event::Payload::Sandbox(
@@ -6112,7 +6012,6 @@ impl KubernetesComputeDriver {
                                 && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
                             {
                                 remove_indexes(&mut sandbox_name_to_id, &mut agent_pod_to_id, &sandbox_id);
-                                driver.forget_attestation(&sandbox_id).await;
                                 let event = WatchSandboxesEvent {
                                     payload: Some(watch_sandboxes_event::Payload::Deleted(
                                         WatchSandboxesDeletedEvent { sandbox_id }
@@ -6641,7 +6540,7 @@ where
                     Some(Event::Apply(obj) | Event::InitApply(obj)) => {
                         let ns = obj.metadata.namespace.clone()
                             .unwrap_or_else(|| default_namespace.clone());
-                        if let Ok((_kube_name, sandbox)) = driver.sandbox_with_attestation(&readiness_client, &ns, obj).await {
+                        if let Ok((_kube_name, sandbox)) = sandbox_from_object_with_sandbox_runtime_readiness(&readiness_client, &ns, obj).await {
                             let event = WatchSandboxesEvent {
                                 payload: Some(watch_sandboxes_event::Payload::Sandbox(
                                     WatchSandboxesSandboxEvent { sandbox: Some(sandbox) }
@@ -6656,7 +6555,6 @@ where
                         if is_openshell_managed(&obj)
                             && let Ok(sandbox_id) = sandbox_id_from_object(&obj)
                         {
-                            driver.forget_attestation(&sandbox_id).await;
                             let event = WatchSandboxesEvent {
                                 payload: Some(watch_sandboxes_event::Payload::Deleted(
                                     WatchSandboxesDeletedEvent { sandbox_id }
@@ -8607,6 +8505,16 @@ fn status_from_object(obj: &DynamicObject) -> Option<SandboxStatus> {
                 .iter()
                 .filter(|condition| condition_observes_current_generation(obj, condition))
                 .filter_map(condition_from_value)
+                // Kubernetes conditions cannot establish trusted attestation results.
+                .filter(|condition| {
+                    !matches!(
+                        condition.r#type.as_str(),
+                        "SupervisorAttested"
+                            | "WorkloadAttested"
+                            | "SupervisorAttestation"
+                            | "WorkloadAttestation"
+                    )
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -9548,8 +9456,6 @@ mod tests {
         )
         .unwrap();
         Arc::new(ConfidentialProfile {
-            reports: None,
-
             store,
             initdata: GuestInitdata::load(&base).unwrap(),
             client_tls: TrustedClientTlsPaths { ca },
@@ -10017,7 +9923,6 @@ mod tests {
             confidential: Arc::new(ConfidentialProfile {
                 #[cfg(test)]
                 _fixture: None,
-                reports: None,
 
                 store,
                 initdata: GuestInitdata::load(&base).unwrap(),
@@ -10534,7 +10439,6 @@ mod tests {
         driver.confidential = Arc::new(ConfidentialProfile {
             #[cfg(test)]
             _fixture: None,
-            reports: None,
 
             store,
             initdata: GuestInitdata::load(&base).unwrap(),
@@ -11829,18 +11733,17 @@ mod tests {
         let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
         let assert_conditions = |sandbox: &Sandbox| {
             let conditions = &sandbox.status.as_ref().unwrap().conditions;
-            assert!(
-                conditions
-                    .iter()
-                    .all(|c| !crate::attestation::RESERVED_TYPES.contains(&c.r#type.as_str()))
-            );
+            assert!(conditions.iter().all(|c| c.reason != "Forged"));
             assert!(conditions.iter().any(|c| c.r#type == "Other"));
         };
         // The same snapshot path is used by get/list and both watch modes.
-        let (_, snapshot) = driver
-            .sandbox_with_attestation(&driver.client, "sandbox-namespace", object.clone())
-            .await
-            .unwrap();
+        let (_, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            "sandbox-namespace",
+            object.clone(),
+        )
+        .await
+        .unwrap();
         assert_conditions(&snapshot);
         let stream = futures::stream::iter([Event::Apply(object)])
             .chain(futures::stream::pending())

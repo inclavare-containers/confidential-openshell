@@ -11,7 +11,6 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 LAYOUTS = {
-    'attestation-observer': r'openshell-attestation-observer',
     'driver': r'openshell-driver-confidential-kubernetes',
     'guest-payload': r'guest-payload.tar',
     'guest-image': r'guest/openshell-guest-[0-9a-f]{12}\.qcow2',

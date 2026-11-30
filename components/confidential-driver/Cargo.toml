@@ -15,10 +15,6 @@ name = "openshell-driver-confidential-kubernetes"
 path = "src/main.rs"
 
 [dependencies]
-openshell-attestation-observer = { path = "../attestation-observer" }
-reqwest = { workspace = true }
-rustls = { workspace = true }
-jsonwebtoken = { workspace = true }
 openshell-core = { path = "../../repos/openshell/crates/openshell-core", default-features = false, features = ["jwt", "otel", "clap"] }
 openshell-crypto = { path = "../../repos/openshell/crates/openshell-crypto", default-features = false, features = ["aws-lc", "tls-kube"] }
 openshell-supervisor-control = { path = "../../repos/openshell/crates/openshell-supervisor-control" }
@@ -46,7 +42,6 @@ thiserror = { workspace = true }
 miette = { workspace = true }
 notify = "8"
 regex = "1"
-rand = { workspace = true }
 rcgen = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
@@ -67,6 +62,7 @@ ring = "0.17"
 [dev-dependencies]
 openshell-otel-test-support = { path = "../../repos/openshell/crates/openshell-otel-test-support" }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+rand = { workspace = true }
 temp-env = "0.3"
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

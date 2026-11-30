@@ -29,7 +29,6 @@ if [[ "$PODVM_MODE" == import ]]; then
   GUEST_ARTIFACTS+=(--artifact "guest-image=$PODVM_QCOW2")
 fi
 python3 deployment/build/manifest.py --profile release \
-  --artifact attestation-observer=artifacts/openshell-attestation-observer \
   --artifact driver=artifacts/openshell-driver-confidential-kubernetes \
   "${GUEST_ARTIFACTS[@]}" \
   --artifact caa-image-archive=artifacts/images/caa.tar \
@@ -41,7 +40,7 @@ for repo in openshell cloud-api-adaptor caa-csi-block-driver; do
   git -C "repos/$repo" archive --format=tar HEAD > "$HANDOFF/source/$repo.tar"
 done
 cp artifacts/build-manifest.json "$HANDOFF/"
-cp artifacts/openshell-driver-confidential-kubernetes artifacts/openshell-attestation-observer \
+cp artifacts/openshell-driver-confidential-kubernetes \
   "$PODVM_REFERENCE_VALUES" artifacts/images/caa.tar artifacts/images/csi.tar \
   artifacts/images/peerpod-controller.tar \
   "$HANDOFF/outputs/"

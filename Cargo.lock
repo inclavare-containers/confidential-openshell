@@ -2396,28 +2396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openshell-attestation-observer"
-version = "0.1.0"
-dependencies = [
- "clap",
- "hex",
- "jsonwebtoken",
- "prost",
- "protoc-bin-vendored",
- "rcgen",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "openshell-core"
 version = "0.1.0"
 dependencies = [
@@ -2501,13 +2479,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "jsonwebtoken",
  "k8s-openapi",
  "kube",
  "kube-runtime",
  "miette",
  "notify",
- "openshell-attestation-observer",
  "openshell-core",
  "openshell-crypto",
  "openshell-isolation-interface",
@@ -2523,9 +2499,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "regex",
- "reqwest",
  "ring",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
