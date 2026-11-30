@@ -1,0 +1,76 @@
+From ba64a711de80a3428628eaefeebbd883917fef88 Mon Sep 17 00:00:00 2001
+From: Mohammed Adnan <muhammedadnan50007@gmail.com>
+Date: Fri, 25 Sep 2026 11:02:23 +0530
+Subject: [PATCH] Enable leader election for csi-provisioner sidecar
+Upstream-PR: https://github.com/confidential-devhub/caa-csi-block-driver/pull/58
+Upstream-Commit: ba64a711de80a3428628eaefeebbd883917fef88
+
+The csi-provisioner runs in a DaemonSet without leader election,
+so every node's provisioner races to handle PVC creation. This can
+cause duplicate cloud volumes on AWS/Azure.
+
+Add --leader-election=true to all deployment manifests and the
+Helm chart template. RBAC already grants coordination.k8s.io/leases
+access.
+
+Subsequently removed by ff8f5262d8ba3aea78e1196f6b09339f5627b1bc.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ charts/caa-csi-block-driver/templates/daemonset.yaml | 1 +
+ deploy/daemonset-aws.yaml                            | 1 +
+ deploy/daemonset-azure.yaml                          | 1 +
+ deploy/daemonset.yaml                                | 1 +
+ 4 files changed, 4 insertions(+)
+
+diff --git a/charts/caa-csi-block-driver/templates/daemonset.yaml b/charts/caa-csi-block-driver/templates/daemonset.yaml
+index 377b0e18..012a21f7 100644
+--- a/charts/caa-csi-block-driver/templates/daemonset.yaml
++++ b/charts/caa-csi-block-driver/templates/daemonset.yaml
+@@ -24,6 +24,7 @@ spec:
+             - "--csi-address=/csi/csi.sock"
+             - "--worker-threads=5"
+             - "--feature-gates=Topology=true"
++            - "--leader-election=true"
+           env:
+             - name: NODE_NAME
+               valueFrom:
+diff --git a/deploy/daemonset-aws.yaml b/deploy/daemonset-aws.yaml
+index 593365ef..2b30f7fb 100644
+--- a/deploy/daemonset-aws.yaml
++++ b/deploy/daemonset-aws.yaml
+@@ -24,6 +24,7 @@ spec:
+             - "--worker-threads=5"
+             # v3.6 has Topology off by default; required for WaitForFirstConsumer.
+             - "--feature-gates=Topology=true"
++            - "--leader-election=true"
+           env:
+             - name: NODE_NAME
+               valueFrom:
+diff --git a/deploy/daemonset-azure.yaml b/deploy/daemonset-azure.yaml
+index 4146109b..a3014713 100644
+--- a/deploy/daemonset-azure.yaml
++++ b/deploy/daemonset-azure.yaml
+@@ -24,6 +24,7 @@ spec:
+             - "--worker-threads=5"
+             # v3.6 has Topology off by default; required for WaitForFirstConsumer.
+             - "--feature-gates=Topology=true"
++            - "--leader-election=true"
+           env:
+             - name: NODE_NAME
+               valueFrom:
+diff --git a/deploy/daemonset.yaml b/deploy/daemonset.yaml
+index dc965710..a48db8ca 100644
+--- a/deploy/daemonset.yaml
++++ b/deploy/daemonset.yaml
+@@ -25,6 +25,7 @@ spec:
+             - "--worker-threads=5"
+             # v3.6 has Topology off by default; required for WaitForFirstConsumer.
+             - "--feature-gates=Topology=true"
++            - "--leader-election=true"
+           env:
+             - name: NODE_NAME
+               valueFrom:
+-- 
+2.43.7
+
