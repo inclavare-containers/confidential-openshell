@@ -17,8 +17,11 @@ storageClass:
   allowVolumeExpansion: false
 alibabacloud:
   region: REGION
+  # Use the same zone as the CAA PodVM subnet.
   zoneId: ZONE
   clusterId: ACK_CLUSTER_ID
+  diskCategory: cloud_essd
+  performanceLevel: PL0
   credentialsSecret: ""
   rrsa:
     enabled: true

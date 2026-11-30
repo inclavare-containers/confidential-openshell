@@ -98,7 +98,8 @@ def assert_resources(resources):
     require(storage['provisioner'] == 'caa-csi-block.csi.confidentialcontainers.io' and storage['allowVolumeExpansion'] is False
             and storage['volumeBindingMode'] == 'Immediate' and storage['reclaimPolicy'] == 'Delete', 'incorrect PeerPod StorageClass semantics')
     expected = {'cloudProvider': 'alibabacloud', 'region': 'REGION', 'zoneId': 'ZONE', 'clusterId': 'ACK_CLUSTER_ID'}
-    require(storage['parameters'] == expected, 'Alibaba storage parameters missing or changed')
+    require(storage['parameters'] == {**expected, 'diskCategory': 'cloud_essd', 'performanceLevel': 'PL0'},
+            'Alibaba storage parameters missing or changed')
     config = one('ConfigMap', volumes['bootstrap-params']['configMap']['name'])
     bootstrap = json.loads(config['data']['bootstrap-params.json'])
     require(all(bootstrap[k] == value for k, value in expected.items()), 'bootstrap Alibaba configuration mismatch')
@@ -154,6 +155,16 @@ class HandoffTests(unittest.TestCase):
     def run_consumer(self):
         return subprocess.run([sys.executable, str(self.trusted / 'consumer.py'), '--consume', str(self.bundle),
                                '--expected-checksums', self.approved], cwd=self.trusted, env=self.env, text=True, capture_output=True)
+
+    def test_alibaba_expansion_defaults_to_false(self):
+        rendered = subprocess.check_output([
+            'helm', 'template', 'caa-csi-block', str(self.bundle / ARCHIVE),
+            '--set', 'provider=alibabacloud',
+            '--set', 'alibabacloud.region=cn-beijing',
+            '--set', 'alibabacloud.zoneId=cn-beijing-i',
+            '--set', 'alibabacloud.clusterId=fixture'], env=self.env, text=True)
+        storage = next(r for r in yaml.safe_load_all(rendered) if r and r['kind'] == 'StorageClass')
+        self.assertIs(storage['allowVolumeExpansion'], False)
 
     def test_only_delivered_package_renders_required_resources(self):
         result = self.run_consumer()

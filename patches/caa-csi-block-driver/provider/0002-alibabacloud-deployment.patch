@@ -1,0 +1,378 @@
+From 3a9e2d2d1d71aa41ec3062279df59d063535bbb3 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:52:24 +0800
+Subject: [PATCH] alibabacloud: add CSI deployment settings and examples
+
+Expose the disk category, ESSD performance level, and PodVM zone in the chart and deployment examples. Project the ACK RRSA token only into the driver and disable expansion in the ACK example because the provider has no expansion support.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ .../templates/_helpers.tpl                    |   3 +
+ .../templates/bootstrap-params.yaml           |   4 +
+ .../templates/daemonset.yaml                  |  27 ++++
+ .../templates/storageclass.yaml               |  15 +-
+ charts/caa-csi-block-driver/values.yaml       |  21 ++-
+ deploy/bootstrap-params-alibabacloud.yaml     |  15 ++
+ deploy/daemonset-alibabacloud.yaml            | 145 ++++++++++++++++++
+ deploy/storageclass-alibabacloud.yaml         |  16 ++
+ 8 files changed, 243 insertions(+), 3 deletions(-)
+ create mode 100644 deploy/bootstrap-params-alibabacloud.yaml
+ create mode 100644 deploy/daemonset-alibabacloud.yaml
+ create mode 100644 deploy/storageclass-alibabacloud.yaml
+
+diff --git a/charts/caa-csi-block-driver/templates/_helpers.tpl b/charts/caa-csi-block-driver/templates/_helpers.tpl
+index 93cd7998..a58273e4 100644
+--- a/charts/caa-csi-block-driver/templates/_helpers.tpl
++++ b/charts/caa-csi-block-driver/templates/_helpers.tpl
+@@ -1,4 +1,7 @@
+ {{- define "caa-csi.validateValues" -}}
++{{- if and (eq .Values.provider "alibabacloud") .Values.alibabacloud.rrsa.enabled .Values.alibabacloud.credentialsSecret }}
++{{- fail "Choose RRSA or alibabacloud.credentialsSecret, not both" }}
++{{- end }}
+ {{- if and (eq .Values.provider "aws") .Values.aws.irsa.enabled .Values.aws.staticCredentials.enabled }}
+ {{- fail "aws.irsa.enabled and aws.staticCredentials.enabled are mutually exclusive — choose one authentication method" }}
+ {{- end }}
+diff --git a/charts/caa-csi-block-driver/templates/bootstrap-params.yaml b/charts/caa-csi-block-driver/templates/bootstrap-params.yaml
+index 850081be..d73aa08f 100644
+--- a/charts/caa-csi-block-driver/templates/bootstrap-params.yaml
++++ b/charts/caa-csi-block-driver/templates/bootstrap-params.yaml
+@@ -20,6 +20,10 @@ data:
+       "azureResourceGroup": {{ required "azure.resourceGroup is required when provider=azure" .Values.azure.resourceGroup | quote }},
+       "azureLocation": {{ required "azure.location is required when provider=azure" .Values.azure.location | quote }},
+       "azureDiskSKU": {{ .Values.azure.diskSku | quote }}
++      {{- else if eq .Values.provider "alibabacloud" }},
++      "region": {{ required "alibabacloud.region is required" .Values.alibabacloud.region | quote }},
++      "zoneId": {{ required "alibabacloud.zoneId is required" .Values.alibabacloud.zoneId | quote }},
++      "clusterId": {{ required "alibabacloud.clusterId is required" .Values.alibabacloud.clusterId | quote }}
+       {{- else if eq .Values.provider "libvirt" }},
+       "cloudProviderVolumePath": {{ .Values.libvirt.volumeDir | quote }}
+       {{- end }}
+diff --git a/charts/caa-csi-block-driver/templates/daemonset.yaml b/charts/caa-csi-block-driver/templates/daemonset.yaml
+index 012a21f7..de366be4 100644
+--- a/charts/caa-csi-block-driver/templates/daemonset.yaml
++++ b/charts/caa-csi-block-driver/templates/daemonset.yaml
+@@ -103,6 +103,19 @@ spec:
+                   key: AWS_SECRET_ACCESS_KEY
+             {{- end }}
+             {{- end }}
++            {{- if and (eq .Values.provider "alibabacloud") .Values.alibabacloud.rrsa.enabled }}
++            - name: ALIBABA_CLOUD_ROLE_ARN
++              value: {{ required "alibabacloud.rrsa.roleArn is required" .Values.alibabacloud.rrsa.roleArn | quote }}
++            - name: ALIBABA_CLOUD_OIDC_PROVIDER_ARN
++              value: {{ required "alibabacloud.rrsa.oidcProviderArn is required" .Values.alibabacloud.rrsa.oidcProviderArn | quote }}
++            - name: ALIBABA_CLOUD_OIDC_TOKEN_FILE
++              value: /var/run/secrets/ack.alibabacloud.com/rrsa-tokens/token
++            {{- end }}
++          {{- if and (eq .Values.provider "alibabacloud") .Values.alibabacloud.credentialsSecret }}
++          envFrom:
++            - secretRef:
++                name: {{ .Values.alibabacloud.credentialsSecret | quote }}
++          {{- end }}
+           {{- with .Values.resources.driver }}
+           resources:
+             {{- toYaml . | nindent 12 }}
+@@ -125,6 +138,11 @@ spec:
+             - mountPath: /etc/caa-csi-block
+               name: bootstrap-params
+               readOnly: true
++            {{- if and (eq .Values.provider "alibabacloud") .Values.alibabacloud.rrsa.enabled }}
++            - name: rrsa-oidc-token
++              mountPath: /var/run/secrets/ack.alibabacloud.com/rrsa-tokens
++              readOnly: true
++            {{- end }}
+             {{- if eq .Values.provider "libvirt" }}
+             - mountPath: {{ .Values.libvirt.volumeDir }}
+               name: libvirt-pool
+@@ -159,6 +177,15 @@ spec:
+           configMap:
+             name: {{ include "caa-csi.bootstrapConfigMapName" . }}
+             optional: true
++        {{- if and (eq .Values.provider "alibabacloud") .Values.alibabacloud.rrsa.enabled }}
++        - name: rrsa-oidc-token
++          projected:
++            sources:
++              - serviceAccountToken:
++                  audience: sts.aliyuncs.com
++                  expirationSeconds: 3600
++                  path: token
++        {{- end }}
+         {{- if eq .Values.provider "libvirt" }}
+         - name: libvirt-pool
+           hostPath:
+diff --git a/charts/caa-csi-block-driver/templates/storageclass.yaml b/charts/caa-csi-block-driver/templates/storageclass.yaml
+index f541c3e4..c843fe25 100644
+--- a/charts/caa-csi-block-driver/templates/storageclass.yaml
++++ b/charts/caa-csi-block-driver/templates/storageclass.yaml
+@@ -2,6 +2,10 @@
+ {{- if and (eq .Values.provider "aws") (not .Values.aws.availabilityZone) (ne .Values.storageClass.volumeBindingMode "WaitForFirstConsumer") }}
+ {{- fail "When provider=aws and aws.availabilityZone is not set, storageClass.volumeBindingMode must be WaitForFirstConsumer (so the AZ is inferred from the scheduled node's topology)" }}
+ {{- end }}
++{{- $allowExpansion := .Values.storageClass.allowVolumeExpansion }}
++{{- if eq $allowExpansion nil }}
++{{- $allowExpansion = ne .Values.provider "alibabacloud" }}
++{{- end }}
+ apiVersion: storage.k8s.io/v1
+ kind: StorageClass
+ metadata:
+@@ -11,7 +15,7 @@ metadata:
+ provisioner: {{ .Values.csiDriver.name }}
+ reclaimPolicy: {{ .Values.storageClass.reclaimPolicy }}
+ volumeBindingMode: {{ .Values.storageClass.volumeBindingMode }}
+-allowVolumeExpansion: {{ .Values.storageClass.allowVolumeExpansion }}
++allowVolumeExpansion: {{ $allowExpansion }}
+ parameters:
+   cloudProvider: {{ .Values.provider }}
+   {{- if eq .Values.provider "aws" }}
+@@ -27,6 +31,15 @@ parameters:
+   azureLocation: {{ required "azure.location is required when provider=azure" .Values.azure.location | quote }}
+   azureDiskSku: {{ .Values.azure.diskSku | quote }}
+   {{- end }}
++  {{- if eq .Values.provider "alibabacloud" }}
++  region: {{ required "alibabacloud.region is required" .Values.alibabacloud.region | quote }}
++  zoneId: {{ required "alibabacloud.zoneId is required" .Values.alibabacloud.zoneId | quote }}
++  clusterId: {{ required "alibabacloud.clusterId is required" .Values.alibabacloud.clusterId | quote }}
++  diskCategory: {{ .Values.alibabacloud.diskCategory | quote }}
++  {{- with .Values.alibabacloud.performanceLevel }}
++  performanceLevel: {{ . | quote }}
++  {{- end }}
++  {{- end }}
+   {{- if eq .Values.provider "libvirt" }}
+   cloudProviderVolumePath: {{ .Values.libvirt.volumeDir | quote }}
+   {{- end }}
+diff --git a/charts/caa-csi-block-driver/values.yaml b/charts/caa-csi-block-driver/values.yaml
+index 43544aa8..0dc8a8eb 100644
+--- a/charts/caa-csi-block-driver/values.yaml
++++ b/charts/caa-csi-block-driver/values.yaml
+@@ -1,4 +1,4 @@
+-# Cloud provider: aws, azure, or libvirt
++# Cloud provider: aws, azure, alibabacloud, or libvirt
+ provider: aws
+ 
+ nameOverride: ""
+@@ -42,6 +42,22 @@ azure:
+   location: ""
+   diskSku: StandardSSD_LRS
+ 
++# Alibaba Cloud provider settings
++alibabacloud:
++  region: ""
++  # Use the same zone as the CAA PodVM subnet.
++  zoneId: ""
++  clusterId: ""
++  diskCategory: cloud_essd
++  # Omit to use PL0 for cloud_essd.
++  performanceLevel: ""
++  # The SDK checks environment credentials before RRSA.
++  credentialsSecret: ""
++  rrsa:
++    enabled: false
++    roleArn: ""
++    oidcProviderArn: ""
++
+ # Libvirt provider settings
+ libvirt:
+   volumeDir: /var/lib/caa-csi-volumes
+@@ -59,7 +75,8 @@ storageClass:
+   name: ""
+   reclaimPolicy: Delete
+   volumeBindingMode: Immediate
+-  allowVolumeExpansion: true
++  # Defaults to false for Alibaba Cloud and true for other providers.
++  allowVolumeExpansion: null
+ 
+ serviceAccount:
+   create: true
+diff --git a/deploy/bootstrap-params-alibabacloud.yaml b/deploy/bootstrap-params-alibabacloud.yaml
+new file mode 100644
+index 00000000..bc34e9c3
+--- /dev/null
++++ b/deploy/bootstrap-params-alibabacloud.yaml
+@@ -0,0 +1,15 @@
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: caa-csi-bootstrap-params
++  namespace: caa-csi-block
++  labels:
++    app: caa-csi-block
++data:
++  bootstrap-params.json: |
++    {
++      "cloudProvider": "alibabacloud",
++      "region": "REGION",
++      "zoneId": "ZONE",
++      "clusterId": "ACK_CLUSTER_ID"
++    }
+diff --git a/deploy/daemonset-alibabacloud.yaml b/deploy/daemonset-alibabacloud.yaml
+new file mode 100644
+index 00000000..c92bbec8
+--- /dev/null
++++ b/deploy/daemonset-alibabacloud.yaml
+@@ -0,0 +1,145 @@
++apiVersion: apps/v1
++kind: DaemonSet
++metadata:
++  name: caa-csi-block-plugin
++  namespace: caa-csi-block
++  labels:
++    app: caa-csi-block
++spec:
++  selector:
++    matchLabels:
++      app: caa-csi-block
++  template:
++    metadata:
++      labels:
++        app: caa-csi-block
++    spec:
++      serviceAccountName: caa-csi-provisioner
++      containers:
++        - name: csi-provisioner
++          image: registry.k8s.io/sig-storage/csi-provisioner:v3.6.0
++          args:
++            - "-v=3"
++            - "--csi-address=/csi/csi.sock"
++            - "--worker-threads=5"
++            # v3.6 has Topology off by default; required for WaitForFirstConsumer.
++            - "--feature-gates=Topology=true"
++            - "--leader-election=true"
++          env:
++            - name: NODE_NAME
++              valueFrom:
++                fieldRef:
++                  fieldPath: spec.nodeName
++            - name: NAMESPACE
++              valueFrom:
++                fieldRef:
++                  fieldPath: metadata.namespace
++            - name: POD_NAME
++              valueFrom:
++                fieldRef:
++                  fieldPath: metadata.name
++          securityContext:
++            privileged: true
++          volumeMounts:
++            - mountPath: /csi
++              name: socket-dir
++
++        - name: node-driver-registrar
++          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.9.0
++          args:
++            - "--v=3"
++            - "--csi-address=/csi/csi.sock"
++            - "--kubelet-registration-path=/var/lib/kubelet/plugins/caa-csi-block/csi.sock"
++          env:
++            - name: KUBE_NODE_NAME
++              valueFrom:
++                fieldRef:
++                  fieldPath: spec.nodeName
++          securityContext:
++            privileged: true
++          volumeMounts:
++            - mountPath: /csi
++              name: socket-dir
++            - mountPath: /registration
++              name: registration-dir
++
++        - name: caa-csi-block-driver
++          image: ghcr.io/confidential-devhub/caa-csi-block-driver:main
++          args:
++            - "--drivername=caa-csi-block.csi.confidentialcontainers.io"
++            - "--endpoint=unix:///csi/csi.sock"
++            - "--nodeid=$(KUBE_NODE_NAME)"
++          env:
++            - name: KUBE_NODE_NAME
++              valueFrom:
++                fieldRef:
++                  fieldPath: spec.nodeName
++            # Empty-store recovery / delete fallback (optional — see deploy/bootstrap-params-alibabacloud.yaml).
++            - name: CSI_CLOUD_PROVIDER
++              value: "alibabacloud"
++            - name: CSI_BOOTSTRAP_PARAMS_FILE
++              value: /etc/caa-csi-block/bootstrap-params.json
++            - name: ALIBABA_CLOUD_ROLE_ARN
++              value: CSI_RAM_ROLE_ARN
++            - name: ALIBABA_CLOUD_OIDC_PROVIDER_ARN
++              value: ACK_OIDC_PROVIDER_ARN
++            - name: ALIBABA_CLOUD_OIDC_TOKEN_FILE
++              value: /var/run/secrets/ack.alibabacloud.com/rrsa-tokens/token
++          securityContext:
++            privileged: true
++          volumeMounts:
++            - mountPath: /csi
++              name: socket-dir
++            - mountPath: /var/lib/kubelet/pods
++              name: mountpoint-dir
++              mountPropagation: Bidirectional
++            - mountPath: /var/lib/kubelet/plugins
++              name: plugins-dir
++              mountPropagation: Bidirectional
++            - mountPath: /run/kata-containers/shared/direct-volumes
++              name: shared-directvols
++            - mountPath: /var/lib/caa-csi-block
++              name: csi-data
++            - mountPath: /etc/caa-csi-block
++              name: bootstrap-params
++              readOnly: true
++            - name: rrsa-oidc-token
++              mountPath: /var/run/secrets/ack.alibabacloud.com/rrsa-tokens
++              readOnly: true
++
++      volumes:
++        - name: socket-dir
++          hostPath:
++            path: /var/lib/kubelet/plugins/caa-csi-block
++            type: DirectoryOrCreate
++        - name: mountpoint-dir
++          hostPath:
++            path: /var/lib/kubelet/pods
++            type: DirectoryOrCreate
++        - name: registration-dir
++          hostPath:
++            path: /var/lib/kubelet/plugins_registry
++            type: Directory
++        - name: plugins-dir
++          hostPath:
++            path: /var/lib/kubelet/plugins
++            type: Directory
++        - name: shared-directvols
++          hostPath:
++            path: /run/kata-containers/shared/direct-volumes/
++            type: DirectoryOrCreate
++        - name: csi-data
++          hostPath:
++            path: /var/lib/caa-csi-block
++            type: DirectoryOrCreate
++        - name: bootstrap-params
++          configMap:
++            name: caa-csi-bootstrap-params
++            optional: true
++        - name: rrsa-oidc-token
++          projected:
++            sources:
++              - serviceAccountToken:
++                  audience: sts.aliyuncs.com
++                  expirationSeconds: 3600
++                  path: token
+diff --git a/deploy/storageclass-alibabacloud.yaml b/deploy/storageclass-alibabacloud.yaml
+new file mode 100644
+index 00000000..97950740
+--- /dev/null
++++ b/deploy/storageclass-alibabacloud.yaml
+@@ -0,0 +1,16 @@
++apiVersion: storage.k8s.io/v1
++kind: StorageClass
++metadata:
++  name: alicloud-disk-essd-peerpod
++provisioner: caa-csi-block.csi.confidentialcontainers.io
++reclaimPolicy: Delete
++volumeBindingMode: Immediate
++allowVolumeExpansion: false
++parameters:
++  cloudProvider: alibabacloud
++  region: REGION
++  # Use the same zone as the CAA PodVM subnet.
++  zoneId: ZONE
++  clusterId: ACK_CLUSTER_ID
++  diskCategory: cloud_essd
++  performanceLevel: PL0
