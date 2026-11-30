@@ -37,16 +37,18 @@ Secret sealing, UID checks and lifecycle recovery.</td>
 </tr>
 <tr>
 <td><code>launch.rs</code>, <code>confidential.rs</code>, private
-<code>bootstrap.rs</code></td>
+<code>bootstrap.rs</code>, <code>guest_egress.rs</code></td>
 <td>Project-owned measured initdata, signed resource descriptors, KBS
-publication, authorization bindings, workspace keys and durable
-journals.</td>
+publication, authorization bindings, workspace keys, durable journals
+and the per-sandbox guest egress policy.</td>
 </tr>
 </tbody>
 </table>
 
-Both Pods require the configured confidential RuntimeClass and immutable image
-digests. The driver verifies each admitted Pod against the launch template
+`--backend` (`OPENSHELL_CONFIDENTIAL_BACKEND`) selects `peerpods` or
+`native-kata` for the deployment; `--confidential-runtime-class` names the
+RuntimeClass in the cluster. Both Pods require that RuntimeClass and immutable
+image digests. The driver verifies each admitted Pod against the launch template
 retained on T, generates Kata policy from that trusted template, binds the
 policy and resource URIs into SHA-384 of the raw initdata TOML, and checks the
 Pod UID, spec and annotation again before gate release. Initdata includes role,
@@ -59,7 +61,7 @@ host-supplied role field alone grants no access.
 Each original bootstrap Secret value becomes a signed CDH vault descriptor
 before any Kubernetes Secret write. The Secret names, keys and mounts remain
 compatible with native runtime binaries. Kata uses its native Secret mount
-handling to invoke CDH inside the guest. Released CoCo CDH 0.22 accepts the
+handling to invoke CDH inside the guest. Released CoCo CDH 0.23.1 accepts the
 `sealed.<ES256 JWS>` vault descriptor; its persistent host P-256 signer
 publishes the verification JWK at `kbs:///default/bootstrap-signer/key`. The
 publisher retains desired resources and authorization in T's private state, then
@@ -112,12 +114,12 @@ Persistent workspaces use one private 32-byte key for the namespace and Sandbox
 CR UID. Owner and PVC/PV journals are recorded before release and support
 cleanup after CR deletion. Peer Pods additionally record the CSI cloud disk ID.
 Native Kata records only the PV UID, which identifies the binding in Kubernetes.
-A measured initializer formats a new LUKS volume with stock cryptsetup; released
-CDH SecureMount reopens it. Only the first creation permits blank-disk
-initialization; restart refuses it. On Peer Pods, APF checks the disk identity.
-On native Kata a restartable init container keeps the Block device attached and
-identifies it to a guest service. Both paths check the active kernel mapping for
-LUKS2, AES-XTS with a 512-bit key and 4096-byte sectors. Ephemeral workloads
+The measured `workspace.toml` carries the key URI, the disk, each container's
+target, the trusted group and whether initialization is allowed; only the first
+creation allows it. On Peer Pods APF checks the disk against it; on native Kata
+a restartable init container keeps the Block device attached and hands it to
+the guest. Both then use the same guest helper, described in the
+[guest README](../../deployment/guest/README.md#persistent-workspace). Ephemeral workloads
 receive no workspace key or encrypted-volume manifest. The driver verifies their
 admitted Pod against the trusted launch template, and the measured Kata policy
 constrains its mounts. Explicit delete first withdraws every T-owned
@@ -141,8 +143,7 @@ another runtime. KBS and registry trust roots are configured independently in
 measured AA/CDH configuration before resource retrieval and image pulls.
 Registry pulls use system trust roots; an optional `--kata-policy-registry-ca`
 file adds certificates while preserving the base CDH configuration's extra
-roots. `REGISTRY_CA` supplies the deployment default, and an empty value selects
-system roots without adding a certificate.
+roots.
 
 The [driver service][driver-service] shows the required operator paths and
 configuration. `OPENSHELL_COMPUTE_DRIVER_SOCKET` carries the private
@@ -155,6 +156,15 @@ Run `cargo test -p openshell-driver-confidential-kubernetes` for driver,
 imported upstream and bootstrap tests. Use the
 [deployment checks][deployment-checks] for hardware attestation, CDH unseal, KBS
 release and lifecycle behavior.
+
+## Ownership and lifecycle
+
+Kubernetes objects are identified by the Sandbox CR UID recorded on T, not by
+labels or annotations. The driver records the owner as soon as the CR is
+created; reads, lists and watches use that record without waiting for KBS
+publication. A watch reports a deletion only after it confirms, by reading the
+CR by name, that no trusted instance of the sandbox remains, and background
+cleanup revokes authorization by the exact UID.
 
 Restart uses the private launch template, command and identity, not CR
 annotations. Stop and explicit delete withdraw authorization from T-owned
@@ -171,8 +181,18 @@ durable trusted attempt records; Kubernetes attempt annotations do not elect a
 writer or authorize secret publication. Completed revocations are no-ops, and
 interrupted batches retry one policy publication before retiring their markers.
 
+## Guest egress
+
+For each sandbox the driver keeps one NetworkPolicy, owned by its Sandbox CR,
+that lets the workload guest reach the KBS address from the base initdata and
+the registry of each of its images, or the image pull proxy when the base
+initdata configures one. Only IP literals become rules. The targets are fixed
+when a generation starts and saved with its attempt; reconciliation restores
+the policy from them without suspending the sandbox. See
+[guest egress](../../docs/architecture.md#guest-egress).
+
 [pinned-upstream-readme]:
   ../../repos/openshell/crates/openshell-driver-kubernetes/README.md
 [driver-service]:
   ../../deployment/openshell/openshell-confidential-driver.service
-[deployment-checks]: ../../docs/deployment.md#10-verify-both-confidential-roles
+[deployment-checks]: ../../docs/deployment.md#5-run-a-sandbox

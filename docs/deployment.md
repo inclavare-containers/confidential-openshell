@@ -168,7 +168,7 @@ Finally record checksums for everything in `$RELEASE`:
 ```bash
 (cd $RELEASE && sha256sum guest.qcow2 references.json kata/system.raw kata/system.efi \
   guest.toml kata-guest.references.json openshell-driver-confidential-kubernetes \
-  > SHA256SUMS)
+  caa-csi-block-driver-*.tgz > SHA256SUMS)
 ```
 
 ## 2. Prepare the trusted host
@@ -337,8 +337,7 @@ The operator client key under `tls/client/` never leaves T.
 
 Use an ACK Pro cluster with containerd, the Terway network plugin with
 NetworkPolicy enabled, and RRSA enabled. Create it in the console or reuse an
-existing one. The verified versions are in the
-[example configuration](../deployment/ack/ack.example.json).
+existing one. Kubernetes 1.36.6-aliyun.1 with containerd 2.3.6 was verified.
 
 ### Cluster network and kubeconfig
 
@@ -452,7 +451,7 @@ digest, then install the chart built from the patched source:
 
 ```bash
 kubectl create namespace caa-csi-block
-helm upgrade --install caa-csi-block "$RELEASE/caa-csi-block-driver.tgz" \
+helm upgrade --install caa-csi-block $RELEASE/caa-csi-block-driver-*.tgz \
   -n confidential-containers-system -f csi-values.yaml --wait
 kubectl -n caa-csi-block rollout status ds/caa-csi-block
 ```

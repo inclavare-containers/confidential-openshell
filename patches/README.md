@@ -6,6 +6,8 @@ official Kata 4.4.0 release unmodified.
 Each queue applies in `series` order with `git am` onto the base commit in
 [sources.lock.json](../deployment/build/sources.lock.json), which also records
 the expected result tree. `SHA256SUMS` covers every patch file.
+[tests/replay-patches.sh](../tests/replay-patches.sh) replays all three queues
+and checks the result trees.
 
 | Component | Base | Queue |
 | --- | --- | --- |

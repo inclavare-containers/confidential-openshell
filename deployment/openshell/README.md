@@ -1,43 +1,23 @@
-# OpenShell configuration reference
+# OpenShell configuration
 
-OpenShell v0.1.9 Gateway/driver units, private driver configuration, Kubernetes
-RBAC and network policies. Supervisors connect directly to the trusted Gateway
-using sandbox-scoped JWTs over TLS. The Gateway authenticates operator client
-certificates and rejects anonymous user requests. Operator private keys stay on
-the trusted host; the driver seals launch credentials for attested guests.
+Files installed on the trusted host by the
+[deployment guide](../../docs/deployment.md#2-prepare-the-trusted-host):
 
-The external driver is registered as `confidential` in both the Gateway unit
-(`--compute-driver confidential`) and its configuration
-(`[openshell.drivers.confidential]`). Its backend still uses Kubernetes. When
-upgrading an installation registered as `kubernetes`, rename that driver table
-and the `compute_driver` setting together, preserving any custom admission
-settings, and install the updated unit. Existing sandbox annotations retain the
-driver name recorded at their last start; the next native Stop/Start updates
-`internal.openshell.ai/compute-driver` to `confidential`. Do not rewrite the
-Gateway database to change this display. After upgrading the gateway and driver,
-set `enable_sandbox_updates = true` in `[openshell.gateway]` of the installed
-`/etc/openshell-confidential/gateway.toml` and restart the gateway.
+| File | Installed as |
+| --- | --- |
+| [`gateway.toml`](gateway.toml) | `/etc/openshell-confidential/gateway.toml` |
+| [`driver.env.example`](driver.env.example) | `/etc/openshell-confidential/driver.env`, with the backend, RuntimeClass, StorageClass and images filled in |
+| [`openshell-confidential-gateway.service`](openshell-confidential-gateway.service), [`openshell-confidential-driver.service`](openshell-confidential-driver.service) | `/etc/systemd/system/` |
+| [`libexec/openshell-confidential/`](libexec/openshell-confidential/) | `/usr/libexec/openshell-confidential/`: policy generator, KBS policy renderer and Trustee tools |
+| [`share/openshell-confidential/`](share/openshell-confidential/) | `/usr/share/openshell-confidential/`: Rego templates and platform references |
+| [`gateway-rbac.yaml`](gateway-rbac.yaml) | Applied to the cluster, with the RuntimeClass name filled in |
 
-Set `OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS` when installing the restricted
-kubeconfig and in `/etc/openshell-confidential/driver.env`. The Gateway uses
-one backend for both roles. The default is `kata-remote` for Peer Pods.
-Select `kata-qemu-tdx` for local TDX guests.
+The Gateway is the unmodified upstream binary. It loads the external driver
+named `confidential` through `--compute-driver-socket`; the driver uses
+Kubernetes for both roles. `OPENSHELL_CONFIDENTIAL_BACKEND` selects
+`peerpods` or `native-kata` once for the whole deployment, and
+`OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS` names the RuntimeClass in that cluster.
 
-Follow the [sequential deployment runbook](../../docs/deployment.md) for
-installation and checks. Edit private operator copies outside
-the checkout; keep credentials and runtime state out of this directory.
-
-When upgrading from the namespace-wide ingress policy, stop existing sandboxes
-and the driver, then remove only the previous managed fences before restarting:
-
-```sh
-kubectl -n openshell delete networkpolicy confidential-ingress-default-deny \
-  --ignore-not-found
-selector=openshell.ai/managed-by=openshell
-kubectl -n openshell delete networkpolicy \
-  -l "$selector,openshell.ai/component=sandbox-supervisor-egress"
-```
-
-The driver recreates supervisor egress policies with upstream behavior on the
-next sandbox start. Workload and control-connection policies remain managed
-by the driver.
+Supervisors connect to the Gateway with sandbox-scoped JWTs over TLS. The
+Gateway authenticates operator client certificates and rejects anonymous
+requests. Operator private keys stay on the trusted host.
