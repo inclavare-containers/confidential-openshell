@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive native Kata 4.4 TDX boot references on the trusted deployment machine."""
+"""Derive native Kata 4.4 TDX boot references on the trusted publisher."""
 import argparse
 from hashlib import sha384
 import json
