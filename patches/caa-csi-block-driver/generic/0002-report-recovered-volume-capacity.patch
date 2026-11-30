@@ -1,0 +1,247 @@
+From 27eeb5dbf50ba651eebff12a5f5c1af43435b4b6 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:36:28 +0800
+Subject: [PATCH] controller: report recovered volume capacity
+
+Check recovered volumes without a content source against the requested range. Record and report the actual size for volumes created through the same path.
+
+Upstream-Status: Pending
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ pkg/driver/capacity_test.go      | 90 ++++++++++++++++++++++++++++++++
+ pkg/driver/controllerserver.go   | 38 +++++++++++---
+ pkg/provider/aws/provider.go     |  2 +-
+ pkg/provider/azure/provider.go   |  6 ++-
+ pkg/provider/libvirt/provider.go |  6 ++-
+ 5 files changed, 132 insertions(+), 10 deletions(-)
+ create mode 100644 pkg/driver/capacity_test.go
+
+diff --git a/pkg/driver/capacity_test.go b/pkg/driver/capacity_test.go
+new file mode 100644
+index 00000000..821bfa28
+--- /dev/null
++++ b/pkg/driver/capacity_test.go
+@@ -0,0 +1,90 @@
++// (C) Copyright Confidential Containers Contributors
++// SPDX-License-Identifier: Apache-2.0
++
++package driver
++
++import (
++	"os"
++	"testing"
++
++	_ "github.com/confidential-devhub/caa-csi-block-driver/pkg/provider/libvirt"
++	"github.com/container-storage-interface/spec/lib/go/csi"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func libvirtCreateRequest(t *testing.T) *csi.CreateVolumeRequest {
++	t.Helper()
++	return &csi.CreateVolumeRequest{
++		Name: "pvc-capacity",
++		Parameters: map[string]string{
++			"cloudProvider":           "libvirt",
++			"cloudProviderVolumePath": t.TempDir(),
++		},
++		VolumeCapabilities: []*csi.VolumeCapability{{
++			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
++			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
++		}},
++	}
++}
++
++func TestCreateVolumeRecoveredLibvirtCapacity(t *testing.T) {
++	const actual = 32 << 20
++	req := libvirtCreateRequest(t)
++	req.CapacityRange = &csi.CapacityRange{RequiredBytes: actual}
++	controller := &controllerServer{store: &volumeStore{dir: t.TempDir()}}
++	if _, err := controller.CreateVolume(t.Context(), req); err != nil {
++		t.Fatal(err)
++	}
++	record, err := controller.store.Load(req.Name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	file, err := os.Stat(record.Path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if file.Size() != actual {
++		t.Fatalf("raw disk has %d bytes, want %d", file.Size(), actual)
++	}
++
++	for _, tc := range []struct {
++		name            string
++		required, limit int64
++		want            codes.Code
++	}{
++		{"compatible range", actual - 1, actual, codes.OK},
++		{"no upper bound", actual - 1, 0, codes.OK},
++		{"below required", actual + 1, 0, codes.AlreadyExists},
++		{"above limit", 0, actual - 1, codes.AlreadyExists},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			req.CapacityRange = &csi.CapacityRange{RequiredBytes: tc.required, LimitBytes: tc.limit}
++			for _, mode := range []string{"recovered", "cached"} {
++				t.Run(mode, func(t *testing.T) {
++					server := controller
++					if mode == "recovered" {
++						server = &controllerServer{store: &volumeStore{dir: t.TempDir()}}
++					}
++					resp, err := server.CreateVolume(t.Context(), req)
++					if status.Code(err) != tc.want {
++						t.Fatalf("CreateVolume returned %v, want %v", err, tc.want)
++					}
++					if tc.want != codes.OK {
++						if _, err := server.store.Load(req.Name); mode == "recovered" && !os.IsNotExist(err) {
++							t.Fatalf("incompatible disk was recorded: %v", err)
++						}
++						return
++					}
++					if got := resp.Volume.CapacityBytes; got != actual {
++						t.Fatalf("reported capacity %d, want %d", got, actual)
++					}
++					rec, err := server.store.Load(req.Name)
++					if err != nil || rec.CapacityBytes != actual {
++						t.Fatalf("stored volume = %+v, error = %v, want %d bytes", rec, err, actual)
++					}
++				})
++			}
++		})
++	}
++}
+diff --git a/pkg/driver/controllerserver.go b/pkg/driver/controllerserver.go
+index c0bf177a..aceb1f7d 100644
+--- a/pkg/driver/controllerserver.go
++++ b/pkg/driver/controllerserver.go
+@@ -105,15 +105,33 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 		}
+ 	}
+ 
+-	capacity := req.GetCapacityRange().GetRequiredBytes()
++	src := req.GetVolumeContentSource()
++	required := req.GetCapacityRange().GetRequiredBytes()
++	limit := req.GetCapacityRange().GetLimitBytes()
++	if src == nil && (required < 0 || limit < 0 || (limit > 0 && required > limit)) {
++		return nil, status.Error(codes.InvalidArgument, "invalid capacity range")
++	}
++	capacity := required
+ 	if capacity == 0 {
+-		capacity = 1073741824 // default 1 GiB
++		capacity = 1 << 30 // default 1 GiB
++	}
++	checkCapacity := func(size int64) error {
++		if src != nil {
++			if size != 0 && size != capacity {
++				return status.Errorf(codes.AlreadyExists,
++					"volume %s already exists with different capacity (%d != %d)", req.GetName(), size, capacity)
++			}
++			return nil
++		}
++		if size < required || (limit > 0 && size > limit) {
++			return status.Errorf(codes.AlreadyExists, "volume %s capacity %d is outside the requested range", req.GetName(), size)
++		}
++		return nil
+ 	}
+ 
+ 	if rec, err := cs.store.Load(req.GetName()); err == nil {
+-		if rec.CapacityBytes != 0 && rec.CapacityBytes != capacity {
+-			return nil, status.Errorf(codes.AlreadyExists,
+-				"volume %s already exists with different capacity (%d != %d)", req.GetName(), rec.CapacityBytes, capacity)
++		if err := checkCapacity(rec.CapacityBytes); err != nil {
++			return nil, err
+ 		}
+ 		csLogger.Printf("CreateVolume: %s already exists, returning existing", req.GetName())
+ 		volumeCtx := map[string]string{"cloudProvider": rec.Provider}
+@@ -136,7 +154,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 	}
+ 
+ 	var volInfo *provider.VolumeInfo
+-	if src := req.GetVolumeContentSource(); src != nil {
++	if src != nil {
+ 		switch {
+ 		case src.GetSnapshot() != nil:
+ 			snapID := src.GetSnapshot().GetSnapshotId()
+@@ -181,6 +199,12 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 	if err != nil {
+ 		return nil, status.Errorf(codes.Internal, "provider.CreateVolume failed: %v", err)
+ 	}
++	if src == nil {
++		capacity = volInfo.SizeBytes
++		if err := checkCapacity(capacity); err != nil {
++			return nil, err
++		}
++	}
+ 
+ 	if err := cs.store.Save(&volumeRecord{
+ 		VolumeID:      req.GetName(),
+@@ -210,7 +234,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
+ 		AccessibleTopology: accessibleTopology(params),
+ 	}
+ 
+-	if src := req.GetVolumeContentSource(); src != nil {
++	if src != nil {
+ 		vol.ContentSource = src
+ 	}
+ 
+diff --git a/pkg/provider/aws/provider.go b/pkg/provider/aws/provider.go
+index d322a568..b15cd273 100644
+--- a/pkg/provider/aws/provider.go
++++ b/pkg/provider/aws/provider.go
+@@ -208,7 +208,7 @@ func (p *AWSProvider) CreateVolume(ctx context.Context, volumeID string, sizeByt
+ 	return &provider.VolumeInfo{
+ 		VolumeID:  volumeID,
+ 		Path:      ebsVolumeID,
+-		SizeBytes: sizeBytes,
++		SizeBytes: int64(aws.ToInt32(result.Size)) * (1 << 30),
+ 		Provider:  "aws",
+ 		Metadata: map[string]string{
+ 			"cloud-volume-path": ebsVolumeID,
+diff --git a/pkg/provider/azure/provider.go b/pkg/provider/azure/provider.go
+index 2aec9691..3b2ba5b7 100644
+--- a/pkg/provider/azure/provider.go
++++ b/pkg/provider/azure/provider.go
+@@ -264,11 +264,15 @@ func (p *AzureProvider) CreateVolume(ctx context.Context, volumeID string, sizeB
+ 	}
+ 	diskID := *result.ID
+ 	logger.Printf("Created Azure Managed Disk %s (id=%s)", name, diskID)
++	var actualSize int64
++	if result.Properties != nil && result.Properties.DiskSizeGB != nil {
++		actualSize = int64(*result.Properties.DiskSizeGB) * gib
++	}
+ 
+ 	return &provider.VolumeInfo{
+ 		VolumeID:  volumeID,
+ 		Path:      diskID,
+-		SizeBytes: sizeBytes,
++		SizeBytes: actualSize,
+ 		Provider:  "azure",
+ 		Metadata: map[string]string{
+ 			"cloud-volume-path": diskID,
+diff --git a/pkg/provider/libvirt/provider.go b/pkg/provider/libvirt/provider.go
+index a44c1a2a..da769d08 100644
+--- a/pkg/provider/libvirt/provider.go
++++ b/pkg/provider/libvirt/provider.go
+@@ -74,7 +74,8 @@ func (p *LibvirtProvider) CreateVolume(ctx context.Context, volumeID string, siz
+ 	}
+ 	volPath := p.volumePath(volumeID)
+ 
+-	if _, err := os.Stat(volPath); os.IsNotExist(err) {
++	info, err := os.Stat(volPath)
++	if os.IsNotExist(err) {
+ 		logger.Printf("Creating volume %s at %s (%d bytes)", volumeID, volPath, sizeBytes)
+ 
+ 		f, err := os.Create(volPath)
+@@ -94,7 +95,10 @@ func (p *LibvirtProvider) CreateVolume(ctx context.Context, volumeID string, siz
+ 			return nil, fmt.Errorf("failed to format %s as %s: %w (output: %s)", volPath, defaultFsType, err, string(out))
+ 		}
+ 		logger.Printf("Formatted %s as %s", volPath, defaultFsType)
++	} else if err != nil {
++		return nil, err
+ 	} else {
++		sizeBytes = info.Size()
+ 		logger.Printf("Volume already exists at %s, reusing (preserving data)", volPath)
+ 	}
+ 
