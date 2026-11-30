@@ -1,0 +1,340 @@
+From b8ca3e57c41e3de0ce9a31898fffdbdf968fc842 Mon Sep 17 00:00:00 2001
+From: Weidong Sun <sunweidong@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 16:55:02 +0800
+Subject: [PATCH] alibabacloud: bound deletion retries while an instance
+ initializes
+
+Failed-create cleanup can ask ECS to delete a VM that is still
+initializing. Retry that status within a 30-second deadline that
+includes the pause between attempts and honors the caller's context.
+
+Finish EIP cleanup after a successful deletion even if ECS responds
+after the caller's deadline.
+
+Proposed for upstream.
+
+Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
+---
+ src/cloud-providers/alibabacloud/provider.go  |  74 +++++++---
+ .../alibabacloud/provider_delete_test.go      | 126 ++++++++++++++++--
+ src/cloud-providers/go.mod                    |   2 +-
+ 3 files changed, 177 insertions(+), 25 deletions(-)
+
+diff --git a/src/cloud-providers/alibabacloud/provider.go b/src/cloud-providers/alibabacloud/provider.go
+index 2edd63c5..de66f800 100644
+--- a/src/cloud-providers/alibabacloud/provider.go
++++ b/src/cloud-providers/alibabacloud/provider.go
+@@ -17,6 +17,7 @@ import (
+ 
+ 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
+ 	ecs "github.com/alibabacloud-go/ecs-20140526/v4/client"
++	teaRuntime "github.com/alibabacloud-go/tea-utils/v2/service"
+ 	"github.com/alibabacloud-go/tea/tea"
+ 	vpc "github.com/alibabacloud-go/vpc-20160428/v6/client"
+ 	"github.com/aliyun/credentials-go/credentials"
+@@ -29,7 +30,8 @@ import (
+ var logger = log.New(log.Writer(), "[adaptor/cloud/alibabacloud] ", log.LstdFlags|log.Lmsgprefix)
+ 
+ const (
+-	maxInstanceNameLen = 63
++	maxInstanceNameLen    = 63
++	instanceDeleteTimeout = 30 * time.Second
+ 
+ 	EnvRoleArn         = "ALIBABA_CLOUD_ROLE_ARN"
+ 	EnvOidcProviderArn = "ALIBABA_CLOUD_OIDC_PROVIDER_ARN"
+@@ -40,14 +42,16 @@ const (
+ type ecsClient interface {
+ 	RunInstances(
+ 		params *ecs.RunInstancesRequest) (*ecs.RunInstancesResponse, error)
+-	DeleteInstance(
+-		params *ecs.DeleteInstanceRequest) (*ecs.DeleteInstanceResponse, error)
++	DeleteInstanceWithOptions(
++		params *ecs.DeleteInstanceRequest, runtime *teaRuntime.RuntimeOptions) (*ecs.DeleteInstanceResponse, error)
+ 	// Describe InstanceTypes
+ 	DescribeInstanceTypes(
+ 		params *ecs.DescribeInstanceTypesRequest) (*ecs.DescribeInstanceTypesResponse, error)
+ 	// Describe InstanceAttribute
+ 	DescribeInstanceAttribute(
+ 		params *ecs.DescribeInstanceAttributeRequest) (*ecs.DescribeInstanceAttributeResponse, error)
++	DescribeInstanceAttributeWithOptions(
++		params *ecs.DescribeInstanceAttributeRequest, runtime *teaRuntime.RuntimeOptions) (*ecs.DescribeInstanceAttributeResponse, error)
+ 	// Create NIC
+ 	CreateNetworkInterface(
+ 		params *ecs.CreateNetworkInterfaceRequest) (*ecs.CreateNetworkInterfaceResponse, error)
+@@ -373,18 +377,13 @@ func (p *alibabaCloudProvider) DeleteInstance(ctx context.Context, instanceID st
+ 		return errors.New("refusing to delete an Alibaba Cloud instance without an ID")
+ 	}
+ 	logger.Printf("Deleting instance (%s)", instanceID)
+-	err := p.waitUntilTimeout(time.Duration(time.Second*30), func() (bool, error) {
+-		err := p.deleteInstanceAndConfirmAbsence(instanceID)
+-		if ecsErrorCode(err) == "IncorrectInstanceStatus" {
+-			logger.Printf("instance %s is not in the correct state to be deleted, retrying", instanceID)
+-			return false, nil
+-		}
+-		return err == nil, err
+-	})
+-	if err != nil {
++	if err := p.deleteInstanceWithRetry(ctx, instanceID); err != nil {
+ 		return fmt.Errorf("failed to delete an instance %s: %w", instanceID, err)
+ 	}
++	return nil
++}
+ 
++func (p *alibabaCloudProvider) finishInstanceDeletion(instanceID string) {
+ 	logger.Printf("Deleted an instance %s", instanceID)
+ 
+ 	p.eipsMu.Lock()
+@@ -398,20 +397,63 @@ func (p *alibabaCloudProvider) DeleteInstance(ctx context.Context, instanceID st
+ 			logger.Printf("delete EIP %s failed: %v", *eipID, err)
+ 		}
+ 	}
++}
+ 
+-	return nil
++func (p *alibabaCloudProvider) deleteInstanceWithRetry(ctx context.Context, instanceID string) error {
++	ctx, cancel := context.WithTimeout(ctx, instanceDeleteTimeout)
++	defer cancel()
++	deadline, _ := ctx.Deadline()
++
++	// The ECS SDK takes no context. Let the caller stop waiting even if an
++	// SDK request is still in flight.
++	result := make(chan error, 1)
++	go func() {
++		for ctx.Err() == nil && time.Now().Before(deadline) {
++			err := p.deleteInstanceAndConfirmAbsence(ctx, instanceID)
++			switch ecsErrorCode(err) {
++			case "IncorrectInstanceStatus", "IncorrectInstanceStatus.Initializing":
++				logger.Printf("instance %s is not in the correct state to be deleted, retrying", instanceID)
++			default:
++				if err == nil {
++					// Cleanup also belongs to a success that arrives after the deadline.
++					p.finishInstanceDeletion(instanceID)
++				}
++				result <- err
++				return
++			}
++			select {
++			case <-ctx.Done():
++				return
++			case <-time.After(time.Second):
++			}
++		}
++	}()
++
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case err := <-result:
++		if ctxErr := ctx.Err(); ctxErr != nil {
++			return ctxErr
++		}
++		return err
++	}
+ }
+ 
+-func (p *alibabaCloudProvider) deleteInstanceAndConfirmAbsence(instanceID string) error {
++func (p *alibabaCloudProvider) deleteInstanceAndConfirmAbsence(ctx context.Context, instanceID string) error {
+ 	id := tea.String(instanceID)
+-	_, err := p.ecsClient.DeleteInstance(&ecs.DeleteInstanceRequest{InstanceId: id, Force: tea.Bool(true)})
++	runtime := &teaRuntime.RuntimeOptions{ReadTimeout: tea.Int(int(instanceDeleteTimeout / time.Millisecond))}
++	_, err := p.ecsClient.DeleteInstanceWithOptions(&ecs.DeleteInstanceRequest{InstanceId: id, Force: tea.Bool(true)}, runtime)
+ 	if err == nil || ecsErrorCode(err) == "InvalidInstanceId.NotFound" {
+ 		return nil
+ 	}
++	if ctxErr := ctx.Err(); ctxErr != nil {
++		return ctxErr
++	}
+ 
+ 	// The instance may have disappeared during concurrent cleanup. Only a
+ 	// typed not-found for the exact ID confirms absence.
+-	_, readErr := p.ecsClient.DescribeInstanceAttribute(&ecs.DescribeInstanceAttributeRequest{InstanceId: id})
++	_, readErr := p.ecsClient.DescribeInstanceAttributeWithOptions(&ecs.DescribeInstanceAttributeRequest{InstanceId: id}, runtime)
+ 	if ecsErrorCode(readErr) == "InvalidInstanceId.NotFound" {
+ 		return nil
+ 	}
+diff --git a/src/cloud-providers/alibabacloud/provider_delete_test.go b/src/cloud-providers/alibabacloud/provider_delete_test.go
+index b7f8a3e0..698ad325 100644
+--- a/src/cloud-providers/alibabacloud/provider_delete_test.go
++++ b/src/cloud-providers/alibabacloud/provider_delete_test.go
+@@ -7,22 +7,31 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 	"testing"
++	"testing/synctest"
++	"time"
+ 
+ 	ecs "github.com/alibabacloud-go/ecs-20140526/v4/client"
++	teaRuntime "github.com/alibabacloud-go/tea-utils/v2/service"
+ 	"github.com/alibabacloud-go/tea/tea"
++	vpc "github.com/alibabacloud-go/vpc-20160428/v6/client"
+ )
+ 
+ type fakeDeleteECSClient struct {
+ 	*ecs.Client
+ 	deleteErrors   []error
++	deleteUnblock  <-chan struct{}
+ 	readError      error
+ 	deleteRequests []*ecs.DeleteInstanceRequest
+ 	readRequests   []*ecs.DescribeInstanceAttributeRequest
+ }
+ 
+-func (f *fakeDeleteECSClient) DeleteInstance(request *ecs.DeleteInstanceRequest) (*ecs.DeleteInstanceResponse, error) {
++func (f *fakeDeleteECSClient) DeleteInstanceWithOptions(request *ecs.DeleteInstanceRequest, _ *teaRuntime.RuntimeOptions) (*ecs.DeleteInstanceResponse, error) {
+ 	f.deleteRequests = append(f.deleteRequests, request)
++	if f.deleteUnblock != nil {
++		<-f.deleteUnblock
++	}
+ 	if len(f.deleteErrors) == 0 {
+ 		return &ecs.DeleteInstanceResponse{}, nil
+ 	}
+@@ -31,7 +40,7 @@ func (f *fakeDeleteECSClient) DeleteInstance(request *ecs.DeleteInstanceRequest)
+ 	return nil, err
+ }
+ 
+-func (f *fakeDeleteECSClient) DescribeInstanceAttribute(request *ecs.DescribeInstanceAttributeRequest) (*ecs.DescribeInstanceAttributeResponse, error) {
++func (f *fakeDeleteECSClient) DescribeInstanceAttributeWithOptions(request *ecs.DescribeInstanceAttributeRequest, _ *teaRuntime.RuntimeOptions) (*ecs.DescribeInstanceAttributeResponse, error) {
+ 	f.readRequests = append(f.readRequests, request)
+ 	if f.readError != nil {
+ 		return nil, f.readError
+@@ -85,12 +94,113 @@ func TestDeleteInstanceConfirmsAbsenceAfterError(t *testing.T) {
+ }
+ 
+ func TestDeleteInstanceRetriesIncorrectStatus(t *testing.T) {
+-	client := &fakeDeleteECSClient{deleteErrors: []error{&tea.SDKError{Code: tea.String("IncorrectInstanceStatus")}}}
+-	p := &alibabaCloudProvider{ecsClient: client}
+-	if err := p.DeleteInstance(context.Background(), "i-starting"); err != nil {
+-		t.Fatal(err)
++	for _, code := range []string{"IncorrectInstanceStatus", "IncorrectInstanceStatus.Initializing"} {
++		t.Run(code, func(t *testing.T) {
++			client := &fakeDeleteECSClient{deleteErrors: []error{&tea.SDKError{Code: tea.String(code)}}}
++			p := &alibabaCloudProvider{ecsClient: client}
++			if err := p.DeleteInstance(context.Background(), "i-starting"); err != nil {
++				t.Fatal(err)
++			}
++			if len(client.deleteRequests) != 2 || tea.StringValue(client.deleteRequests[1].InstanceId) != "i-starting" {
++				t.Fatalf("unexpected deletion requests: %v", client.deleteRequests)
++			}
++		})
+ 	}
+-	if len(client.deleteRequests) != 2 || tea.StringValue(client.deleteRequests[1].InstanceId) != "i-starting" {
+-		t.Fatalf("unexpected deletion requests: %v", client.deleteRequests)
++}
++
++func TestDeleteInstanceStopsWhileInitializing(t *testing.T) {
++	for _, test := range []struct {
++		name     string
++		cancelAt time.Duration
++		blockSDK bool
++		wantTime time.Duration
++		wantErr  error
++	}{
++		{"deadline", 0, false, 30 * time.Second, context.DeadlineExceeded},
++		{"deadline during an SDK call", 0, true, 30 * time.Second, context.DeadlineExceeded},
++		{"caller cancels while waiting", 1500 * time.Millisecond, false, 1500 * time.Millisecond, context.Canceled},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				initializing := &tea.SDKError{Code: tea.String("IncorrectInstanceStatus.Initializing")}
++				// The fixture only accepts deletion after the deadline.
++				client := &fakeDeleteECSClient{deleteErrors: slices.Repeat([]error{initializing}, 31)}
++				if test.blockSDK {
++					unblock := make(chan struct{})
++					defer close(unblock)
++					client.deleteUnblock = unblock
++				}
++				p := &alibabaCloudProvider{ecsClient: client}
++				ctx, cancel := context.WithCancel(t.Context())
++				defer cancel()
++				if test.cancelAt > 0 {
++					timer := time.AfterFunc(test.cancelAt, cancel)
++					defer timer.Stop()
++				}
++				start := time.Now()
++				err := p.DeleteInstance(ctx, "i-starting")
++				if elapsed := time.Since(start); elapsed != test.wantTime || !errors.Is(err, test.wantErr) {
++					t.Fatalf("DeleteInstance() returned %v after %v, want %v after %v", err, elapsed, test.wantErr, test.wantTime)
++				}
++			})
++		})
+ 	}
+ }
++
++type fakeDeleteVPCClient struct {
++	vpcClient
++	unbound  []string
++	released []string
++}
++
++func (f *fakeDeleteVPCClient) UnassociateEipAddress(request *vpc.UnassociateEipAddressRequest) (*vpc.UnassociateEipAddressResponse, error) {
++	f.unbound = append(f.unbound, tea.StringValue(request.AllocationId))
++	return &vpc.UnassociateEipAddressResponse{}, nil
++}
++
++func (f *fakeDeleteVPCClient) DescribeEipAddresses(*vpc.DescribeEipAddressesRequest) (*vpc.DescribeEipAddressesResponse, error) {
++	addresses := &vpc.DescribeEipAddressesResponseBodyEipAddresses{}
++	if len(f.released) == 0 {
++		addresses.EipAddress = []*vpc.DescribeEipAddressesResponseBodyEipAddressesEipAddress{
++			{Status: tea.String("Available")},
++		}
++	}
++	return &vpc.DescribeEipAddressesResponse{Body: &vpc.DescribeEipAddressesResponseBody{
++		EipAddresses: addresses,
++	}}, nil
++}
++
++func (f *fakeDeleteVPCClient) ReleaseEipAddress(request *vpc.ReleaseEipAddressRequest) (*vpc.ReleaseEipAddressResponse, error) {
++	f.released = append(f.released, tea.StringValue(request.AllocationId))
++	return &vpc.ReleaseEipAddressResponse{}, nil
++}
++
++func TestDeleteInstanceCleansUpEIPAfterDeadline(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		unblock := make(chan struct{})
++		network := &fakeDeleteVPCClient{}
++		p := &alibabaCloudProvider{
++			ecsClient:     &fakeDeleteECSClient{deleteUnblock: unblock},
++			vpcClient:     network,
++			serviceConfig: &Config{Region: "cn-hangzhou"},
++			eips:          map[string]*string{"i-target": tea.String("eip-target")},
++		}
++
++		start := time.Now()
++		err := p.DeleteInstance(t.Context(), "i-target")
++		elapsed := time.Since(start)
++		close(unblock)
++		synctest.Wait()
++
++		if !errors.Is(err, context.DeadlineExceeded) || elapsed != 30*time.Second {
++			t.Fatalf("DeleteInstance() = %v after %v, want deadline exceeded after 30s", err, elapsed)
++		}
++		want := []string{"eip-target"}
++		if !slices.Equal(network.unbound, want) || !slices.Equal(network.released, want) {
++			t.Fatalf("unbound %v, released %v, want exactly one unbind and release of %v", network.unbound, network.released, want)
++		}
++		if _, exists := p.eips["i-target"]; exists {
++			t.Fatal("released EIP still recorded for the deleted instance")
++		}
++	})
++}
+diff --git a/src/cloud-providers/go.mod b/src/cloud-providers/go.mod
+index 7ebb417e..f566e78d 100644
+--- a/src/cloud-providers/go.mod
++++ b/src/cloud-providers/go.mod
+@@ -15,6 +15,7 @@ require (
+ 	github.com/IBM/vpc-go-sdk v0.93.0
+ 	github.com/alibabacloud-go/darabonba-openapi/v2 v2.0.10
+ 	github.com/alibabacloud-go/tea v1.3.8
++	github.com/alibabacloud-go/tea-utils/v2 v2.0.7
+ 	github.com/alibabacloud-go/vpc-20160428/v6 v6.12.5
+ 	github.com/aliyun/credentials-go v1.4.13
+ 	github.com/avast/retry-go/v4 v4.7.0
+@@ -41,7 +42,6 @@ require (
+ 	github.com/alibabacloud-go/debug v1.0.1 // indirect
+ 	github.com/alibabacloud-go/endpoint-util v1.1.0 // indirect
+ 	github.com/alibabacloud-go/openapi-util v0.1.1 // indirect
+-	github.com/alibabacloud-go/tea-utils/v2 v2.0.7 // indirect
+ 	github.com/alibabacloud-go/tea-xml v1.1.3 // indirect
+ 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.4 // indirect
+ 	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.19 // indirect
