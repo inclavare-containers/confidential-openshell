@@ -101,8 +101,14 @@ overlay goes in afterwards.
 
 ```bash
 cd $SRC/cloud-api-adaptor/src/cloud-api-adaptor/podvm
-make TEE_PLATFORM=tdx VERIFY_PROVENANCE=yes podvm-binaries
+lock=$REPO/deployment/artifacts.lock.json
+pause_repo=$(jq -r .pause_image.ref $lock); pause_repo=${pause_repo%@*}
+pause_digest=$(jq -r .pause_image.amd64_manifest $lock)
+make TEE_PLATFORM=tdx VERIFY_PROVENANCE=yes \
+  PAUSE_REPO=$pause_repo@sha256 PAUSE_VERSION=${pause_digest#sha256:} podvm-binaries
 ```
+
+`PAUSE_REPO` and `PAUSE_VERSION` pin the pause bundle to the locked digest.
 
 Build the CDH ttRPC client used by the native workspace. It is not part of the
 guest-components release binaries; build it from guest-components v0.23.1 with
