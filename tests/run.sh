@@ -3,29 +3,21 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
-export PATH="/usr/local/go/bin:/usr/local/bin:$PATH"
 export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
-test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/co-tests.XXXXXX")"
+test_tmp="$(mktemp -d)"
 export TMPDIR="$test_tmp"
-fixture="$(mktemp -d "$root/.local/initdata-check.XXXXXX")"
-trap 'rm -rf -- "$fixture" "$test_tmp"' EXIT
-for component in cloud-api-adaptor peerpod-ctrl caa-csi-block-driver; do
-  test -d ".local/build-sources/$component" || bash deployment/build/prepare-sources.sh "$component"
-done
-python3 deployment/build/manifest.py --check-test-sources > "$fixture/source-manifest.json"
-python3 tests/check-layout.py
-components/confidential-driver/check-upstream-provenance.sh
-cargo fmt --all -- --check
-OPENSHELL_INITDATA_FIXTURE_OUT="$fixture/initdata" cargo test --offline --locked -p openshell-driver-confidential-kubernetes
-python3 tests/check-driver-initdata.py "$fixture/initdata"
-(cd tests && go test -mod=readonly ./policy -count=1)
-PYTHONPATH=deployment/runtime python3 -m unittest discover -s tests/contracts -v
-python3 -m unittest discover -s tests/e2e -v
-(cd .local/build-sources/cloud-api-adaptor/src/cloud-api-adaptor && go test -mod=readonly ./pkg/forwarder/interceptor ./cmd/agent-protocol-forwarder ./pkg/adaptor/cloud ./pkg/podnetwork)
-(cd .local/build-sources/cloud-api-adaptor/src/cloud-providers && go test -mod=readonly -tags=alibabacloud ./alibabacloud)
-(cd .local/build-sources/peerpod-ctrl/src/cloud-providers && go test -mod=readonly -tags=alibabacloud ./alibabacloud)
-# Compile the upstream controller packages and tests without starting envtest.
-(cd .local/build-sources/peerpod-ctrl/src/peerpod-ctrl && go test -mod=readonly -tags=alibabacloud -run '^$' ./...)
-(cd .local/build-sources/caa-csi-block-driver && go test -mod=readonly ./...)
+trap 'rm -rf -- "$test_tmp"' EXIT
+sources="$test_tmp/sources"
+bash tests/replay-patches.sh "$sources"
 
-bash tests/render-charts.sh
+(cd "$sources/cloud-api-adaptor/src/cloud-api-adaptor" && go test -mod=readonly ./pkg/forwarder/interceptor ./cmd/agent-protocol-forwarder ./pkg/adaptor/cloud ./pkg/podnetwork)
+(cd "$sources/cloud-api-adaptor/src/cloud-providers" && go test -mod=readonly -tags=alibabacloud ./alibabacloud)
+(cd "$sources/peerpod-ctrl/src/cloud-providers" && go test -mod=readonly -tags=alibabacloud ./alibabacloud)
+# Compile the upstream controller packages and tests without starting envtest.
+(cd "$sources/peerpod-ctrl/src/peerpod-ctrl" && go test -mod=readonly -tags=alibabacloud -run '^$' ./...)
+(cd "$sources/caa-csi-block-driver" && go test -mod=readonly ./...)
+
+helm package "$sources/caa-csi-block-driver/charts/caa-csi-block-driver" --destination "$test_tmp"
+mv "$test_tmp"/caa-csi-block-driver-*.tgz "$test_tmp/caa-csi-block-driver.tgz"
+CSI_CHART="$test_tmp/caa-csi-block-driver.tgz" bash tests/render-charts.sh
+bash tests/run-core.sh

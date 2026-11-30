@@ -19,6 +19,10 @@ jobs:
           sudo apt-get install -y pkg-config libssl-dev libseccomp-dev protobuf-compiler python3-cryptography python3-yaml git-lfs
           toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: repos/cloud-api-adaptor/src/cloud-api-adaptor/go.mod
+          cache-dependency-path: tests/go.sum
       - uses: actions/cache@v4
         with:
           path: |
@@ -26,7 +30,35 @@ jobs:
             ~/.cargo/git
             target
           key: core-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Cache locked Rust dependencies
-        run: cargo fetch --locked
+      - name: Fetch locked Rust and Go dependencies
+        run: |
+          cargo fetch --locked
+          (cd tests && go mod download)
+      - name: Fetch pinned chart, manifest and policy inputs
+        run: |
+          lock=deployment/runtime/artifacts.lock.json
+          cache=artifacts/cache/helm
+          mkdir -p "$cache" artifacts/cache/kata-policy
+          for name in agent_sandbox_manifest cert_manager_chart kata_tools; do
+            url=$(jq -er --arg name "$name" '.downloads[$name].url' "$lock")
+            sha=$(jq -er --arg name "$name" '.downloads[$name].sha256' "$lock")
+            file="$cache/${url##*/}"
+            curl -fsSL "$url" -o "$file"
+            printf '%s  %s\n' "$sha" "$file" | sha256sum -c -
+          done
+          tar -I zstd -xOf "$cache"/kata-tools-static-*.tar.zst ./opt/kata/share/defaults/kata-containers/rules.rego \
+            > artifacts/cache/kata-policy/rules.rego
+          helm pull oci://ghcr.io/confidential-containers/cloud-api-adaptor/charts/peerpods --version 0.6.0 --destination "$cache"
+          curl -fsSL https://github.com/kata-containers/kata-containers/releases/download/4.4.0/kata-deploy-4.4.0.tgz \
+            -o "$cache/kata-deploy-4.4.0.tgz"
+          jq -r '.charts | to_entries[] | "\(.value)  \(.key)"' "$lock" | (cd "$cache" && sha256sum -c -)
+      - name: Replay patch queues and render charts
+        run: |
+          sources="$RUNNER_TEMP/patch-sources"
+          bash tests/replay-patches.sh "$sources"
+          mkdir -p artifacts/charts
+          helm package "$sources/caa-csi-block-driver/charts/caa-csi-block-driver" --destination artifacts/charts
+          mv artifacts/charts/caa-csi-block-driver-*.tgz artifacts/charts/caa-csi-block-driver.tgz
+          bash tests/render-charts.sh
       - name: Run offline contracts
         run: bash tests/run-core.sh

@@ -5,7 +5,7 @@
 /confidential.toml
 /.qoder/
 
-# Source handoff archives are generated deliverables, not repository inputs.
+# Generated source archives.
 /confidential-openshell-source-*.tar.gz
 /confidential-openshell-source-*.tar.gz.sha256
 
