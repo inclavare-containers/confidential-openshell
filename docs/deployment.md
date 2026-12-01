@@ -478,7 +478,8 @@ kubectl -n caa-csi-block rollout status ds/caa-csi-block
 
 The StorageClass uses `cloud_essd` at `PL0` and does not allow expansion.
 
-Continue with [connecting T](#4-connect-the-trusted-host) using:
+Set `RUNTIME_CLASS=kata-remote` in the shell on T and continue with
+[connecting T](#4-connect-the-trusted-host) using:
 
 | `driver.env` key | ACK value |
 | --- | --- |
@@ -514,22 +515,27 @@ rsync -a $RELEASE/kata/ $WORKER:/opt/openshell-guest/
 
 ### Kata runtime
 
-Install the upstream kata-deploy chart with the guest drop-in:
+Install the upstream kata-deploy chart with the guest drop-in. Set
+`K8S_DISTRIBUTION` to the chart's name for your distribution: `k8s`, or `k3s`,
+`rke2` or `k0s` for distributions that manage their own containerd template.
+K3s v1.35.5+k3s1 with containerd 2.2.3-k3s1 was verified; it loads the chart's
+containerd drop-ins by itself.
 
 ```bash
+K8S_DISTRIBUTION=k3s
 helm upgrade --install coco \
   oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy --version 4.4.0 \
   -n coco-system --create-namespace -f deployment/baremetal/kata-values.yaml \
+  --set k8sDistribution=$K8S_DISTRIBUTION \
   --set-file shims.qemu-tdx.dropIn=$RELEASE/guest.toml
-kubectl -n coco-system rollout status daemonset/kata-deploy
+until kubectl -n coco-system rollout status daemonset/kata-deploy --timeout=10m; do
+  sleep 10
+done
 kubectl label runtimeclass kata-qemu-tdx openshell.ai/sandbox-attachable=true --overwrite
 ```
 
-For a distribution that manages its own containerd template, also set the
-chart's `k8sDistribution`, for example `--set k8sDistribution=k3s`. K3s
-v1.35.5+k3s1 with containerd 2.2.3-k3s1 was verified; it loads the chart's
-containerd drop-ins by itself. Changing the containerd configuration restarts
-the runtime once, so wait for the rollout before continuing.
+Changing the containerd configuration restarts the runtime, and on K3s the
+whole K3s service, so the API can drop briefly; the loop waits it out.
 
 ### Workspace storage
 
@@ -564,7 +570,8 @@ other image you use. The allow list is shared by all sandboxes. TLS to the
 registry stays end to end, and image digests are pinned in the measured
 policy.
 
-Continue with [connecting T](#4-connect-the-trusted-host) using:
+Set `RUNTIME_CLASS=kata-qemu-tdx` in the shell on T and continue with
+[connecting T](#4-connect-the-trusted-host) using:
 
 | `driver.env` key | Native value |
 | --- | --- |
@@ -577,22 +584,22 @@ Continue with [connecting T](#4-connect-the-trusted-host) using:
 
 ### Cluster components and Gateway access
 
-Install Agent Sandbox, pinned to the upstream controller digest:
+Run the `kubectl` commands in this section with a cluster administrator
+context. Install Agent Sandbox, pinned to the upstream controller digest:
 
 ```bash
 kubectl apply --server-side -k deployment/agent-sandbox
 kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller
 ```
 
-Grant the Gateway its restricted service account. Run these commands with a
-cluster administrator context. Put your RuntimeClass name into
+Grant the Gateway its restricted service account, with your RuntimeClass in
 [the RBAC file](../deployment/openshell/gateway-rbac.yaml), then create a
 kubeconfig for the account:
 
 ```bash
 kubectl create namespace openshell
-sed 's/REPLACE_WITH_RUNTIME_CLASS/kata-remote/' deployment/openshell/gateway-rbac.yaml \
-  | kubectl apply -f -   # kata-qemu-tdx on native Kata
+sed "s/REPLACE_WITH_RUNTIME_CLASS/$RUNTIME_CLASS/" deployment/openshell/gateway-rbac.yaml \
+  | kubectl apply -f -
 kc=/etc/openshell-confidential/kubeconfig
 kubectl -n openshell get secret openshell-gateway-token -o jsonpath='{.data.ca\.crt}' \
   | base64 -d > /etc/openshell-confidential/cluster-ca.pem

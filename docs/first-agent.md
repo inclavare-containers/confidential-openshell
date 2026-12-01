@@ -49,8 +49,9 @@ API keys are entered on T through `openshell provider create`. The workload
 receives placeholders; the supervisor checks the destination and substitutes the
 real credential. Client config files contain the endpoint and model, not keys.
 
-For native Kata with the pinned Community image, add `--memory 16Gi` to each
-`sandbox create` command below so the guest can unpack its layers in memory.
+For native Kata with the pinned Community image, the guest needs memory to
+unpack its layers. Set `CREATE_OPTS="--memory 16Gi"` on native Kata and leave
+it empty on ACK; each `sandbox create` below passes it along.
 
 A sandbox accepts uploads and connections once the Gateway reports it
 `Ready`, which can be a little after its Pods start. Define this helper once in
@@ -58,9 +59,12 @@ the shell on **T**:
 
 ```bash
 wait_ready() {
-  until [ "$(openshell sandbox get "$1" --output json | jq -r .phase)" = Ready ]; do
+  for _ in $(seq 120); do
+    [ "$(openshell sandbox get "$1" --output json | jq -r .phase)" = Ready ] && return
     sleep 5
   done
+  echo "$1 is not Ready after 10 minutes" >&2
+  return 1
 }
 ```
 
@@ -71,7 +75,7 @@ On **T**, create a shell, upload the OpenCode config and connect:
 ```bash
 SANDBOX=opencode-demo
 openshell sandbox create --name "$SANDBOX" --provider bailian-openai \
-  --tty --detach
+  --tty --detach $CREATE_OPTS
 wait_ready "$SANDBOX"
 openshell sandbox upload "$SANDBOX" "$CONFIG_DIR/opencode.json" \
   /sandbox/opencode.json --no-git-ignore
@@ -94,7 +98,7 @@ On **T**:
 ```bash
 SANDBOX=codex-demo
 openshell sandbox create --name "$SANDBOX" --provider bailian-openai \
-  --tty --detach
+  --tty --detach $CREATE_OPTS
 wait_ready "$SANDBOX"
 openshell sandbox upload "$SANDBOX" "$CONFIG_DIR/codex.toml" \
   /sandbox/.codex/config.toml --no-git-ignore
@@ -123,7 +127,7 @@ On **T**:
 ```bash
 SANDBOX=claude-demo
 openshell sandbox create --name "$SANDBOX" --provider bailian-anthropic \
-  --tty --detach
+  --tty --detach $CREATE_OPTS
 wait_ready "$SANDBOX"
 openshell sandbox upload "$SANDBOX" "$CONFIG_DIR/claude.json" \
   /sandbox/claude.json --no-git-ignore
@@ -155,7 +159,6 @@ reconnect and run the harness command again:
 ```bash
 openshell sandbox stop "$SANDBOX"
 openshell sandbox start "$SANDBOX"
-wait_ready "$SANDBOX"
 openshell sandbox connect "$SANDBOX"
 ```
 
