@@ -9107,6 +9107,7 @@ async fn kubernetes_sandbox_pod_is_gone(
         Ok(Ok(_)) => Ok(false),
         Ok(Err(KubeError::Api(err))) if err.code == 404 => Ok(true),
         Ok(Err(err)) => Err(err.to_string()),
+        Err(_) if request_timeout < KUBE_API_TIMEOUT => Ok(false),
         Err(_) => Err(format!(
             "timed out after {}s waiting for Kubernetes API while checking sandbox pod termination",
             request_timeout.as_secs()
@@ -11992,6 +11993,25 @@ mod tests {
             error.contains("role Pod deletion was not confirmed"),
             "{error}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delete_ack_reports_role_deadline_when_it_expires_during_pod_get() {
+        let service = tower::service_fn(|_: http::Request<kube::client::Body>| {
+            std::future::pending::<
+                Result<http::Response<kube::client::Body>, std::convert::Infallible>,
+            >()
+        });
+        let pods = Api::<Pod>::namespaced(Client::new(service, "openshell"), "openshell");
+        let error = wait_for_sandbox_role_pods_deleted(
+            &pods,
+            "sandbox-cr",
+            "os-supervisor-sandbox-id",
+            tokio::time::Instant::now() + Duration::from_millis(400),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Sandbox role Pod deletion was not confirmed");
     }
 
     #[tokio::test]
