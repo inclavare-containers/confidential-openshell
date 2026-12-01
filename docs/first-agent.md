@@ -52,6 +52,18 @@ real credential. Client config files contain the endpoint and model, not keys.
 For native Kata with the pinned Community image, add `--memory 16Gi` to each
 `sandbox create` command below so the guest can unpack its layers in memory.
 
+A sandbox accepts uploads and connections once the Gateway reports it
+`Ready`, which can be a little after its Pods start. Define this helper once in
+the shell on **T**:
+
+```bash
+wait_ready() {
+  until [ "$(openshell sandbox get "$1" --output json | jq -r .phase)" = Ready ]; do
+    sleep 5
+  done
+}
+```
+
 ## OpenCode
 
 On **T**, create a shell, upload the OpenCode config and connect:
@@ -60,6 +72,7 @@ On **T**, create a shell, upload the OpenCode config and connect:
 SANDBOX=opencode-demo
 openshell sandbox create --name "$SANDBOX" --provider bailian-openai \
   --tty --detach
+wait_ready "$SANDBOX"
 openshell sandbox upload "$SANDBOX" "$CONFIG_DIR/opencode.json" \
   /sandbox/opencode.json --no-git-ignore
 openshell sandbox connect "$SANDBOX"
@@ -82,6 +95,7 @@ On **T**:
 SANDBOX=codex-demo
 openshell sandbox create --name "$SANDBOX" --provider bailian-openai \
   --tty --detach
+wait_ready "$SANDBOX"
 openshell sandbox upload "$SANDBOX" "$CONFIG_DIR/codex.toml" \
   /sandbox/.codex/config.toml --no-git-ignore
 openshell sandbox connect "$SANDBOX"
@@ -110,6 +124,7 @@ On **T**:
 SANDBOX=claude-demo
 openshell sandbox create --name "$SANDBOX" --provider bailian-anthropic \
   --tty --detach
+wait_ready "$SANDBOX"
 openshell sandbox upload "$SANDBOX" "$CONFIG_DIR/claude.json" \
   /sandbox/claude.json --no-git-ignore
 openshell sandbox connect "$SANDBOX"
@@ -140,6 +155,7 @@ reconnect and run the harness command again:
 ```bash
 openshell sandbox stop "$SANDBOX"
 openshell sandbox start "$SANDBOX"
+wait_ready "$SANDBOX"
 openshell sandbox connect "$SANDBOX"
 ```
 

@@ -525,8 +525,11 @@ kubectl -n coco-system rollout status daemonset/kata-deploy
 kubectl label runtimeclass kata-qemu-tdx openshell.ai/sandbox-attachable=true --overwrite
 ```
 
-Set the chart's `k8sDistribution` for distributions that manage their own
-containerd template.
+For a distribution that manages its own containerd template, also set the
+chart's `k8sDistribution`, for example `--set k8sDistribution=k3s`. K3s
+v1.35.5+k3s1 with containerd 2.2.3-k3s1 was verified; it loads the chart's
+containerd drop-ins by itself. Changing the containerd configuration restarts
+the runtime once, so wait for the rollout before continuing.
 
 ### Workspace storage
 
@@ -568,7 +571,7 @@ Continue with [connecting T](#4-connect-the-trusted-host) using:
 | `OPENSHELL_CONFIDENTIAL_BACKEND` | `native-kata` |
 | `OPENSHELL_CONFIDENTIAL_RUNTIME_CLASS` | `kata-qemu-tdx` |
 | `OPENSHELL_K8S_WORKSPACE_STORAGE_CLASS` | your Immediate Block StorageClass |
-| `OPENSHELL_KATA_OCI_VERSION` | the cluster's OCI version (`1.2.1` on K3s 1.35) |
+| `OPENSHELL_KATA_OCI_VERSION` | the workers' containerd OCI version (`1.3.0` on the verified K3s) |
 
 ## 4. Connect the trusted host
 
@@ -581,13 +584,15 @@ kubectl apply --server-side -k deployment/agent-sandbox
 kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller
 ```
 
-Grant the Gateway its restricted service account. Replace the RuntimeClass
-name in [the RBAC file](../deployment/openshell/gateway-rbac.yaml) with yours,
-then create a kubeconfig for it:
+Grant the Gateway its restricted service account. Run these commands with a
+cluster administrator context. Put your RuntimeClass name into
+[the RBAC file](../deployment/openshell/gateway-rbac.yaml), then create a
+kubeconfig for the account:
 
 ```bash
 kubectl create namespace openshell
-kubectl apply -f gateway-rbac.yaml
+sed 's/REPLACE_WITH_RUNTIME_CLASS/kata-remote/' deployment/openshell/gateway-rbac.yaml \
+  | kubectl apply -f -   # kata-qemu-tdx on native Kata
 kc=/etc/openshell-confidential/kubeconfig
 kubectl -n openshell get secret openshell-gateway-token -o jsonpath='{.data.ca\.crt}' \
   | base64 -d > /etc/openshell-confidential/cluster-ca.pem
@@ -637,7 +642,7 @@ install -m 0644 deployment/openshell/openshell-confidential-driver.service \
   deployment/openshell/openshell-confidential-gateway.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now openshell-confidential-driver openshell-confidential-gateway
-curl -fsS http://127.0.0.1:17671/readyz
+curl -fsS --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:17671/readyz
 ```
 
 ### Log in
