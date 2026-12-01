@@ -497,7 +497,10 @@ TDX-capable bare-metal workers.
 Prepare each worker with the
 [CoCo TDX host guide](https://confidentialcontainers.org/docs/getting-started/prerequisites/hardware/tdx/):
 TDX-enabled firmware, host kernel and KVM, and the quote generation service.
-Check it with `systemctl status qgsd`.
+The firmware must load the TDX module before the kernel starts; an upstream
+kernel initializes it but does not load it, and enables TDX in KVM only with
+`kvm_intel.tdx=1`. Check that `/sys/module/kvm_intel/parameters/tdx` reads
+`Y` and that `systemctl status qgsd` is active.
 
 ### Guest artifacts
 
