@@ -11,7 +11,6 @@ which reads 4294967295 as -1 and leaves the group unchanged.
 Parse it as 31 bits so that larger values are rejected.
 
 Signed-off-by: Dominic Evans <dominic.evans@uk.ibm.com>
-Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
 ---
  src/cloud-api-adaptor/pkg/forwarder/interceptor/interceptor.go | 3 ++-
  .../pkg/forwarder/interceptor/interceptor_test.go              | 2 +-

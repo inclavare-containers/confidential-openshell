@@ -14,8 +14,6 @@ Helm chart template. RBAC already grants coordination.k8s.io/leases
 access.
 
 Subsequently removed by ff8f5262d8ba3aea78e1196f6b09339f5627b1bc.
-
-Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
 ---
  charts/caa-csi-block-driver/templates/daemonset.yaml | 1 +
  deploy/daemonset-aws.yaml                            | 1 +

@@ -14,7 +14,6 @@ NodePublishVolume, and record it in mountInfo.json under the fsGroup
 metadata key for CAA to apply in the PodVM.
 
 Signed-off-by: Dominic Evans <dominic.evans@uk.ibm.com>
-Signed-off-by: Weidong Sun <sunweidong@linux.alibaba.com>
 ---
  docs/architecture.md          |  4 +++
  pkg/driver/nodeserver.go      | 18 +++++++++++
