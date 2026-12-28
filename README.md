@@ -14,6 +14,9 @@ v0.1.9 CLI and Gateway, the confidential driver and Trustee. Run the control
 plane on a trusted system reachable from the guests. Treat the Kubernetes
 workers, including the bare-metal host, as untrusted.
 
+See the [release notes](releases/) for versioned features, component versions
+and deployment limitations.
+
 Start with the [deployment guide](docs/deployment.md). It builds the release
 and deploys either backend with upstream tools: release binaries, Helm,
 kubectl and systemd. Then [run your first agent](docs/first-agent.md). See
